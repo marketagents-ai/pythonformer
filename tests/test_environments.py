@@ -1,0 +1,105 @@
+"""Smoke tests for the Pythonformer environment abstraction."""
+
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List
+
+import pytest
+
+from pythonformer.envs.config import EnvironmentType
+from pythonformer.envs import ENVIRONMENTS, Environment, Task, register_environment
+from pythonformer.envs.config import EnvConfig
+from pythonformer.envs.math_python import MathPythonEnv
+from pythonformer.core.models import TrajectoryResult, Turn
+
+
+@pytest.fixture
+def config() -> EnvConfig:
+    return EnvConfig(name="dummy-test")
+
+
+@register_environment(name="dummy-test")
+class DummyEnvironment(Environment):
+    name: str = "dummy-test"
+
+    def load_tasks(self, limit=None):  # type: ignore[override]
+        count = limit or 1
+        return [Task(id=f"task-{i}", prompt=f"prompt-{i}") for i in range(count)]
+
+    async def run_task(self, task: Task) -> TrajectoryResult:  # type: ignore[override]
+        turns = [Turn(role="user", content=task.prompt)]
+        return TrajectoryResult(
+            success=True,
+            final_answer="42",
+            turns=turns,
+            num_code_blocks=0,
+            system_prompt="",
+        )
+
+
+@pytest.mark.asyncio
+async def test_environment_generate_runs(config: EnvConfig):
+    env = ENVIRONMENTS.create("dummy-test", config)
+    summary = await env.generate(limit=2)
+    assert summary.environment == "dummy-test"
+    assert summary.total_tasks == 2
+    assert summary.successful == 2
+    assert summary.failed == 0
+    assert env.stats.total == 2
+
+
+@pytest.mark.asyncio
+async def test_registry_lookup_by_type(config: EnvConfig):
+    # Register a temporary class for lookup by EnvironmentType if needed later
+    env = ENVIRONMENTS.create("dummy-test", config)
+    assert isinstance(env, Environment)
+
+
+from unittest.mock import MagicMock, AsyncMock, patch
+import pythonformer.envs.environment
+from pythonformer.core.services import ServiceContainer, SandboxService
+
+@pytest.mark.asyncio
+async def test_environment_uses_injected_sandbox(config: EnvConfig):
+    # Create mock sandbox service
+    mock_sandbox = MagicMock(spec=SandboxService)
+    mock_sandbox.create_session.return_value = "session-123"
+    
+    # Mock execute to return a result with the answer "42"
+    mock_result = MagicMock()
+    mock_result.output = "42"
+    mock_result.success = True
+    mock_result.files_created = []
+    mock_result.files_modified = []
+    mock_sandbox.execute.return_value = mock_result
+    
+    container = ServiceContainer(sandbox=mock_sandbox)
+    
+    # Create environment with injected services 
+    env = MathPythonEnv(config=config, services=container)
+    
+    # Mock generate_response on the class/instance using patch
+    # We use a context manager to patch the method on the class for the duration of the test
+    # or just patch the instance method if pydantic allows, but here patch.object is safer
+    with patch.object(MathPythonEnv, 'generate_response', new_callable=AsyncMock) as mock_generate:
+        mock_generate.side_effect = [
+            "Let's calculate.\n<python>\nprint(42)\n</python>",
+            "The answer is \\boxed{42}.",
+            ""  # Safety stop
+        ]
+        
+        task = Task(id="test-1", prompt="Calculate 42")
+        result = await env.run_task(task)
+    
+    # Verify sandbox usage
+    mock_sandbox.create_session.assert_called_once()
+    mock_sandbox.execute.assert_called_with("print(42)", session_id="session-123")
+    mock_sandbox.delete_session.assert_called_with("session-123")
+    
+    assert result.success
+    assert result.final_answer == "The answer is \\boxed{42}."
+
+if __name__ == "__main__":
+    import asyncio
+    async def run():
+        pass
+    asyncio.run(run())

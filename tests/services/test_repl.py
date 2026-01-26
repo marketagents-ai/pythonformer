@@ -1,0 +1,127 @@
+"""Tests for sandbox service implementations."""
+
+import pytest
+from unittest.mock import Mock, patch, MagicMock
+
+from pythonformer.core.services.sandboxes.sandbox import SandboxService
+from pythonformer.core.services.sandboxes.repl import REPLSandbox
+from pythonformer.core.services.container import ServiceContainer
+
+
+class TestREPLSandbox:
+    """Tests for REPLSandbox."""
+
+    def test_init_default_url(self):
+        """Test default server URL."""
+        service = REPLSandbox()
+        assert service.server_url == "http://localhost:5003"
+
+    def test_init_custom_url(self):
+        """Test custom server URL."""
+        service = REPLSandbox(server_url="http://custom:8000")
+        assert service.server_url == "http://custom:8000"
+
+    def test_session_id_initially_none(self):
+        """Test session_id is None before create_session."""
+        service = REPLSandbox()
+        assert service.session_id is None
+
+    @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
+    def test_create_session_delegates_to_client(self, mock_client_class):
+        """Test create_session calls REPLClient.create_session."""
+        mock_client = Mock()
+        mock_client.create_session.return_value = "session-123"
+        mock_client_class.return_value = mock_client
+
+        service = REPLSandbox()
+        session_id = service.create_session(context="test context")
+
+        mock_client.create_session.assert_called_once()
+        assert session_id == "session-123"
+        assert service.session_id == "session-123"
+
+    @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
+    def test_execute_uses_current_session(self, mock_client_class):
+        """Test execute uses current session if not specified."""
+        mock_client = Mock()
+        mock_client.create_session.return_value = "session-123"
+        mock_client_class.return_value = mock_client
+
+        service = REPLSandbox()
+        service.create_session()
+        service.execute("print('hello')")
+
+        mock_client.execute.assert_called_with("print('hello')", "session-123")
+
+    @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
+    def test_execute_with_explicit_session(self, mock_client_class):
+        """Test execute with explicit session_id."""
+        mock_client = Mock()
+        mock_client_class.return_value = mock_client
+
+        service = REPLSandbox()
+        service.execute("print('hello')", session_id="explicit-session")
+
+        mock_client.execute.assert_called_with("print('hello')", "explicit-session")
+
+    @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
+    def test_delete_session_clears_current(self, mock_client_class):
+        """Test delete_session clears current session ID."""
+        mock_client = Mock()
+        mock_client.create_session.return_value = "session-123"
+        mock_client_class.return_value = mock_client
+
+        service = REPLSandbox()
+        service.create_session()
+        assert service.session_id == "session-123"
+
+        service.delete_session()
+        assert service.session_id is None
+
+    @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
+    def test_context_manager_cleanup(self, mock_client_class):
+        """Test context manager cleans up session on exit."""
+        mock_client = Mock()
+        mock_client_class.return_value = mock_client
+
+        with REPLSandbox() as service:
+            pass
+
+        mock_client.delete_session.assert_called_once()
+
+    @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
+    def test_health_check_delegates(self, mock_client_class):
+        """Test health_check delegates to client."""
+        mock_client = Mock()
+        mock_client.health_check.return_value = True
+        mock_client_class.return_value = mock_client
+
+        service = REPLSandbox()
+        result = service.health_check()
+
+        assert result is True
+        mock_client.health_check.assert_called_once()
+
+
+class TestServiceContainer:
+    """Tests for ServiceContainer."""
+
+    def test_empty_container(self):
+        """Test creating empty container."""
+        container = ServiceContainer()
+        assert container.sandbox is None
+        assert container.inference is None
+        assert container.storage is None
+
+    def test_container_with_sandbox(self):
+        """Test container with sandbox service."""
+        mock_sandbox = MagicMock(spec=SandboxService)
+        container = ServiceContainer(sandbox=mock_sandbox)
+        assert container.sandbox is mock_sandbox
+
+    def test_container_model_copy(self):
+        """Test container can be copied."""
+        mock_sandbox = MagicMock(spec=SandboxService)
+        container = ServiceContainer(sandbox=mock_sandbox)
+        copied = container.model_copy()
+        assert copied.sandbox is mock_sandbox
