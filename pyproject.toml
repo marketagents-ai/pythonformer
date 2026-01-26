@@ -1,0 +1,39 @@
+[project]
+name = "pythonformer"
+version = "0.1.0"
+description = "RL dataset generation environments for Python reasoning agents"
+readme = "pythonformer/README.md"
+requires-python = ">=3.10"
+authors = [
+  { name = "MarketAgents Team" }
+]
+dependencies = [
+  "pydantic>=2.6",
+  "datasets>=2.15",
+  "tqdm>=4.66",
+  "openai>=1.6",
+  "python-dotenv>=1.0",
+  "pyyaml>=6.0",
+  "requests>=2.31",
+  "aiohttp>=3.9",
+  "typing-extensions>=4.9"
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.4",
+  "pytest-asyncio>=0.23"
+]
+
+[tool.uv]
+package = true
+
+[tool.setuptools.packages.find]
+include = ["pythonformer*"]
+exclude = ["tests*", "dashboard*", "agent_storage*", "db*", "example_scripts*", "minference*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+pythonpath = [
+  "."
+]
