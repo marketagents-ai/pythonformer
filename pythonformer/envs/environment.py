@@ -1,0 +1,827 @@
+"""Environment abstractions for Pythonformer.
+
+This module introduces a pluggable RL-style environment interface that unifies
+pipeline, REPL, inference, and reward handling across task types. The goal is to
+allow new environments (math puzzles, long-context reasoning, SWE, games, etc.)
+to reuse a shared execution core while customizing context ingestion and rollout
+strategy.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, Union
+
+from pydantic import BaseModel, Field, PrivateAttr
+
+from .config import EnvConfig, EnvironmentType
+from pythonformer.core.models import (
+    AnswerParser,
+    AnswerVerifier,
+    BoxedAnswerParser,
+    PipelineStats,
+    SimpleEqualityVerifier,
+    TrajectoryResult,
+    Turn,
+)
+from pythonformer.core.services import ServiceContainer, SandboxService, InferenceService
+if False:  # Type checking only
+    from pythonformer.core.models.execution import ExecutionResult
+from .prompts import BASE_SYSTEM_PROMPT
+from . import parsers
+
+# Debug utilities for pretty printing
+try:
+    from ..utils.debug import (
+        print_repl_output, print_state, print_final_answer,
+        print_task_start, print_task_result, print_messages,
+        print_code_block, print_sub_agent_calls
+    )
+except ImportError:
+    # Fallbacks if debug utils unavailable
+    def print_repl_output(*args, **kwargs): pass
+    def print_state(*args, **kwargs): pass
+    def print_final_answer(*args, **kwargs): pass
+    def print_task_start(*args, **kwargs): pass
+    def print_task_result(*args, **kwargs): pass
+    def print_messages(*args, **kwargs): pass
+    def print_code_block(*args, **kwargs): pass
+
+from minference.enregistry import EntityRegistry
+from minference.lite.inference import InferenceOrchestrator
+from minference.lite.models import (
+    ChatMessage,
+    ChatThread,
+    LLMConfig,
+    MessageRole,
+    ResponseFormat,
+    SystemPrompt,
+)
+
+try:  # Database inserter is optional
+    from ..core.services.storage.env_storage import EnvStorageService as PythonformerDataInserter
+except ImportError:  # pragma: no cover - optional dependency
+    PythonformerDataInserter = None  # type: ignore
+
+from pythonformer.core import RewardFunction, TrajectoryMetrics, get_reward_function
+
+try:
+    from ..core.services.sandboxes import REPLClient
+    from ..core.models.execution import ExecutionResult
+except ImportError:
+    REPLClient = ExecutionResult = None  # type: ignore # before client lands
+
+EntityRegistry()
+logger = logging.getLogger(__name__)
+
+
+class SandboxSession:
+    """Proxy for a specific sandbox session."""
+
+    def __init__(self, service: SandboxService, session_id: str):
+        self.service = service
+        self.session_id = session_id
+
+    def execute(self, code: str) -> "ExecutionResult":
+        return self.service.execute(code, session_id=self.session_id)
+
+    def execute_bash(self, code: str, timeout: Optional[int] = None) -> "ExecutionResult":
+        return self.service.execute_bash(code, timeout=timeout, session_id=self.session_id)
+
+
+class EnvironmentError(RuntimeError):
+    """Raised when an environment encounters a non-recoverable issue."""
+
+
+class Task(BaseModel):
+    """Description of a single dataset task to be processed."""
+
+    id: str
+    prompt: str
+    context: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TrajectoryState(BaseModel):
+    """Mutable rollout state tracked across environment steps."""
+
+    task: Task
+    turns: List[Dict[str, Any]] = Field(default_factory=list)
+    result: Optional[TrajectoryResult] = None
+    extras: Dict[str, Any] = Field(default_factory=dict)
+
+
+class EnvironmentRunSummary(BaseModel):
+    """Aggregated results for a batch of tasks."""
+
+    environment: str
+    total_tasks: int
+    successful: int
+    failed: int
+    num_errors: int = 0
+    stats: PipelineStats
+    results: List[TrajectoryResult] = Field(default_factory=list)
+
+    class Config:
+        arbitrary_types_allowed = True
+
+
+EnvironmentFactory = Callable[[EnvConfig, Optional[Any]], "Environment"]
+EnvT = TypeVar("EnvT", bound="Environment")
+
+
+class EnvironmentRegistry:
+    """Global registry for available environment classes."""
+
+    def __init__(self) -> None:
+        self._by_name: Dict[str, Type[Environment]] = {}
+        self._by_type: Dict[EnvironmentType, Type[Environment]] = {}
+
+    def register(
+        self,
+        *,
+        name: Optional[str] = None,
+        env_type: Optional[EnvironmentType] = None,
+    ) -> Callable[[Type[EnvT]], Type[EnvT]]:
+        """Decorator for registering Environment subclasses."""
+
+        def _decorator(cls: Type[EnvT]) -> Type[EnvT]:
+            key_name = name or cls.__name__.lower()
+            if key_name in self._by_name:
+                raise EnvironmentError(f"Environment '{key_name}' is already registered")
+            self._by_name[key_name] = cls
+
+            if env_type is not None:
+                if env_type in self._by_type:
+                    raise EnvironmentError(
+                        f"EnvironmentType '{env_type.value}' already registered with "
+                        f"{self._by_type[env_type].__name__}"
+                    )
+                self._by_type[env_type] = cls
+            return cls
+
+        return _decorator
+
+    def create(
+        self,
+        identifier: Union[str, EnvironmentType],
+        config: EnvConfig,
+        data_inserter: Optional[PythonformerDataInserter] = None,
+        **extra,
+    ) -> "Environment":
+        """Instantiate an environment by name or EnvironmentType."""
+
+        cls: Optional[Type[Environment]] = None
+        if isinstance(identifier, EnvironmentType):
+            cls = self._by_type.get(identifier)
+        else:
+            cls = self._by_name.get(identifier)
+
+        if cls is None:
+            raise EnvironmentError(f"Unknown environment '{identifier}'")
+
+        return cls(config=config, data_inserter=data_inserter, **extra)
+
+    def get(self, identifier: Union[str, EnvironmentType]) -> Type[Environment]:
+        if isinstance(identifier, EnvironmentType):
+            cls = self._by_type.get(identifier)
+        else:
+            cls = self._by_name.get(identifier)
+        if cls is None:
+            raise EnvironmentError(f"Unknown environment '{identifier}'")
+        return cls
+
+    def available(self) -> List[str]:
+        return sorted(self._by_name.keys())
+
+
+ENVIRONMENTS = EnvironmentRegistry()
+
+
+def get_environment(identifier: Union[str, EnvironmentType]) -> Type[Environment]:
+    """Convenience wrapper around the global environment registry."""
+    return ENVIRONMENTS.get(identifier)
+
+
+class Environment(BaseModel, ABC):
+    """Base class for all Pythonformer environments."""
+
+    config: EnvConfig
+    data_inserter: Optional[Any] = Field(default=None, exclude=True)
+    max_parallel_rollouts: int = Field(default=4, ge=1)
+    reward_function_name: Optional[str] = None
+    enable_rewards: bool = True
+
+    stats: PipelineStats = Field(default_factory=PipelineStats)
+    name: str = Field(default_factory=lambda: "environment")
+    services: Optional[ServiceContainer] = Field(default=None, description="Injected services")
+
+    # Internal caches / runtime-only attributes
+    _orchestrator: Optional[Any] = PrivateAttr(default=None)
+    _inference_service: Optional[InferenceService] = PrivateAttr(default=None)
+    _reward_function: Optional[RewardFunction] = PrivateAttr(default=None)
+    _answer_parser: AnswerParser = PrivateAttr(default_factory=BoxedAnswerParser)
+    _answer_verifier: AnswerVerifier = PrivateAttr(default_factory=SimpleEqualityVerifier)
+
+    class Config:
+        arbitrary_types_allowed = True
+        validate_assignment = True
+
+    def __init__(self, **data: Any) -> None:  # type: ignore[override]
+        answer_parser = data.pop("answer_parser", BoxedAnswerParser())
+        answer_verifier = data.pop("answer_verifier", SimpleEqualityVerifier())
+
+        config = data.get("config")
+        if config is None:
+            raise ValueError("Environment requires an 'config' argument of type EnvConfig")
+        if not isinstance(config, EnvConfig):
+            raise TypeError("config must be an instance of EnvConfig")
+
+        super().__init__(**data)
+        self._answer_parser = answer_parser
+        self._answer_verifier = answer_verifier
+        if self.reward_function_name and get_reward_function:
+            self._reward_function = get_reward_function(self.reward_function_name)
+        elif self.enable_rewards and get_reward_function:
+            # Fall back to dataset setting when available
+            reward_name = getattr(self.config.dataset, "reward_function", None)
+            if reward_name:
+                self._reward_function = get_reward_function(reward_name)
+            else:
+                self._reward_function = None
+
+    # ------------------------------------------------------------------
+    # Parser & verifier accessors
+    # ------------------------------------------------------------------
+    @property
+    def answer_parser(self) -> AnswerParser:
+        return self._answer_parser
+
+    @answer_parser.setter
+    def answer_parser(self, parser: AnswerParser) -> None:
+        self._answer_parser = parser
+
+    @property
+    def answer_verifier(self) -> AnswerVerifier:
+        return self._answer_verifier
+
+    @answer_verifier.setter
+    def answer_verifier(self, verifier: AnswerVerifier) -> None:
+        self._answer_verifier = verifier
+
+    # ---------------------------------------------------------------------
+    # Lifecycle hooks
+    # ---------------------------------------------------------------------
+    async def setup(self) -> None:
+        """Prepare environment resources (REPL sessions, orchestrators, etc.)."""
+        self._ensure_orchestrator()
+        
+        # Link storage to legacy data_inserter if not already set
+        if self.data_inserter is None and self.services and self.services.storage:
+            self.data_inserter = self.services.storage
+            
+        await self.on_setup()
+
+    async def on_setup(self) -> None:
+        """Subclass hook executed during :meth:`setup`."""
+        return None
+
+    async def finalize(self) -> None:
+        """Tear down resources. Subclasses should override as needed."""
+        await self.on_finalize()
+
+    async def on_finalize(self) -> None:
+        return None
+
+    # ---------------------------------------------------------------------
+    # Dataset / task handling
+    # ---------------------------------------------------------------------
+    def load_tasks(self, limit: Optional[int] = None) -> Sequence[Task]:
+        """Return Task objects to process. Must be implemented by subclass."""
+
+        raise NotImplementedError("load_tasks must be implemented by Environment subclasses")
+
+    async def run_task(self, task: Task) -> TrajectoryResult:
+        """Execute a full trajectory for the supplied task."""
+
+        return await self._run_standard_task(task)
+
+    # ------------------------------------------------------------------
+    # Hooks for subclasses to customize behaviour
+    # ------------------------------------------------------------------
+    def build_system_prompt(self, task: Task) -> str:
+        instructions = self.get_environment_instructions(task)
+        return BASE_SYSTEM_PROMPT.format(
+            max_output=self.config.repl.max_output_chars,
+            environment_instructions=instructions.strip() if instructions else "(No additional instructions.)",
+        )
+
+    def get_environment_instructions(self, task: Task) -> str:
+        return ""
+
+    def format_initial_message(self, task: Task) -> str:
+        return task.prompt
+
+    def prepare_repl_context(self, task: Task) -> Optional[str]:
+        return task.context
+
+    def enable_bash_for_task(self, task: Task) -> bool:
+        return False
+
+    def build_sub_agent_config(self) -> Dict[str, Any]:
+        return {
+            "model": self.config.sub_llm.model,
+            "client": self.config.sub_llm.client.value,
+            "temperature": self.config.sub_llm.temperature,
+            "max_tokens": self.config.sub_llm.max_tokens,
+        }
+
+    def extract_inline_answers(self, response: str) -> List[str]:
+        """Extract candidate answers directly from an assistant response."""
+
+        return self.answer_parser.extract_inline(response)
+
+    def accept_response_without_code(self, response: str, *, num_code_blocks: int) -> Optional[str]:
+        if num_code_blocks > 0 and self.extract_inline_answers(response):
+            return response
+        return None
+
+    def format_tool_response(self, execution: Any, code: str) -> str:
+        output = getattr(execution, "output", "")
+        execution_time_ms = getattr(execution, "execution_time_ms", 0) or 0
+        error = getattr(execution, "error", None)
+        truncated = getattr(execution, "truncated", False)
+        files_created = getattr(execution, "files_created", None) or []
+
+        lines: List[str] = []
+        if output:
+            lines.append(str(output))
+        if execution_time_ms:
+            lines.append(f"[Execution: {execution_time_ms}ms]")
+        if error:
+            lines.append(f"[Error: {error}]")
+        if truncated:
+            lines.append("[Output truncated]")
+        if files_created:
+            lines.append(f"[Files created: {', '.join(files_created)}]")
+
+        tool_payload = "\n".join(lines) if lines else "(no output)"
+        response = f"<repl>\n{tool_payload}\n</repl>"
+
+        sub_agent_calls = getattr(execution, "sub_agent_calls", None) or []
+        for call in sub_agent_calls:
+            task_preview = getattr(call, "task", "")
+            if len(task_preview) > 100:
+                task_preview = task_preview[:100] + "..."
+            response += f"\n<sub_agent task=\"{task_preview}\">\n{getattr(call, 'response', '')}\n</sub_agent>"
+
+        state_formatted = getattr(execution, "state_formatted", None)
+        if state_formatted and state_formatted != "(empty state)":
+            response += f"\n<state>\n{state_formatted}\n</state>"
+
+        return response
+
+    def get_expected_answer(self, task: Task) -> Optional[str]:
+        meta = task.metadata or {}
+        expected = meta.get("expected_answer") if isinstance(meta, dict) else None
+        if isinstance(expected, str):
+            return expected
+        return None
+
+    def extract_candidate_answers(self, result: TrajectoryResult) -> List[str]:
+        """Collect candidate answers from a finished trajectory."""
+
+        return self.answer_parser.extract_from_result(result)
+
+    def normalize_expected_answer(self, expected: str) -> str:
+        return self.answer_parser.normalize(expected)
+
+    def normalize_candidate_answer(self, candidate: str) -> str:
+        return self.answer_parser.normalize(candidate)
+
+    def evaluate_answer(self, task: Task, result: TrajectoryResult) -> Optional[bool]:
+        expected = self.get_expected_answer(task)
+        if not expected or not result.final_answer:
+            return None
+
+        candidates = self.extract_candidate_answers(result)
+        if not candidates:
+            return None
+
+        return self.answer_verifier.verify(
+            expected=expected,
+            candidates=[self.normalize_candidate_answer(candidate) for candidate in candidates],
+            task_metadata=task.metadata if isinstance(task.metadata, dict) else None,
+            trajectory=result,
+        )
+
+    # ------------------------------------------------------------------
+    # Default execution loop
+    # ------------------------------------------------------------------
+    async def _run_standard_task(self, task: Task) -> TrajectoryResult:
+        system_prompt = self.build_system_prompt(task)
+        initial_message = self.format_initial_message(task)
+
+        turns: List[Turn] = [Turn(role="user", content=initial_message)]
+        messages: List[Dict[str, str]] = [{"role": "user", "content": initial_message}]
+
+        step_rewards: List[float] = []
+        total_reward = 0.0
+        num_errors = 0
+        num_code_blocks = 0
+        final_answer_text: Optional[str] = None
+
+        sub_agent_config = self.build_sub_agent_config()
+
+        async with self.repl_session(
+            context=self.prepare_repl_context(task),
+            sub_agent_config=sub_agent_config,
+            enable_bash=self.enable_bash_for_task(task),
+        ) as repl:
+            for _ in range(self.config.repl.max_turns):
+                response = await self.generate_response(messages=messages, system_prompt=system_prompt)
+                if not response:
+                    break
+
+                if parsers.has_hallucinated_repl(response):
+                    response = parsers.strip_hallucinated_repl(response)
+
+                final_answer = parsers.extract_final_answer(response)
+                code_blocks = parsers.extract_code_blocks(response)
+
+                if final_answer and code_blocks:
+                    response = parsers.strip_final_answer(response)
+                    final_answer = None
+
+                if final_answer and num_code_blocks == 0:
+                    continue
+
+                turns.append(Turn(role="assistant", content=response))
+                messages.append({"role": "assistant", "content": response})
+
+                if final_answer and num_code_blocks > 0:
+                    final_answer_text = final_answer
+                    break
+
+                if not code_blocks:
+                    accepted = self.accept_response_without_code(response, num_code_blocks=num_code_blocks)
+                    if accepted is not None:
+                        final_answer_text = accepted
+                        break
+                    
+                    # Prompt assistant to provide code if it just talked without action
+                    messages.append({"role": "user", "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished."})
+                    continue
+
+                for block_type, code in code_blocks:
+                    if block_type not in ("python", "bash"):
+                        continue
+
+                    # Pretty print code block in debug mode
+                    if self.config.debug:
+                        print_code_block(code, language=block_type)
+
+                    if block_type == "python":
+                        execution = repl.execute(code)
+                    elif block_type == "bash":
+                        execution = repl.execute_bash(code)
+                    
+                    num_code_blocks += 1
+
+                    reward = getattr(execution, "reward", 0.0) or 0.0
+                    step_rewards.append(reward)
+                    total_reward += reward
+                    if getattr(execution, "error", None):
+                        num_errors += 1
+
+                    tool_response = self.format_tool_response(execution, code)
+                    turns.append(Turn(role="tool", content=tool_response, code=code))
+                    messages.append({"role": "tool", "content": tool_response})
+
+                    # Pretty print REPL output in debug mode
+                    if self.config.debug:
+                        print_repl_output(
+                            output=execution.output,
+                            error=getattr(execution, "error", None),
+                            execution_time_ms=getattr(execution, "execution_time_ms", 0),
+                            truncated=getattr(execution, "truncated", False)
+                        )
+                        if getattr(execution, "sub_agent_calls", None):
+                            print_sub_agent_calls([{"task": c.task, "response": c.response} for c in execution.sub_agent_calls])
+                            
+                        if getattr(execution, "state_formatted", None) and execution.state_formatted != "(empty state)":
+                            print_state(execution.state_formatted)
+
+            else:
+                final_answer_text = None
+
+        result = TrajectoryResult(
+            success=final_answer_text is not None,
+            final_answer=final_answer_text or "",
+            turns=turns,
+            num_code_blocks=num_code_blocks,
+            system_prompt=system_prompt,
+            total_reward=total_reward,
+            step_rewards=step_rewards,
+            num_errors=num_errors,
+        )
+
+        answer_correct = self.evaluate_answer(task, result)
+        self.compute_reward(result, answer_correct=answer_correct)
+        
+        # Pretty print final answer and result in debug mode
+        if self.config.debug:
+            if result.final_answer:
+                boxed_answers = self._answer_parser.extract_from_result(result)
+                print_final_answer(result.final_answer, boxed_answers, answer_correct)
+            print_task_result(result.success, len(result.turns), result.num_code_blocks, answer_correct)
+        
+        return result
+
+    # ---------------------------------------------------------------------
+    # Orchestration helpers
+    # ---------------------------------------------------------------------
+    def _ensure_orchestrator(self) -> None:
+        """Initialize inference service and orchestrator."""
+        # Prioritize services container
+        if self.services and self.services.inference:
+            self._inference_service = self.services.inference
+            return
+
+        # Fallback to direct minference orchestration
+        if self._orchestrator is not None:
+            return
+
+        try:
+            from minference.lite.inference import InferenceOrchestrator
+            self._orchestrator = InferenceOrchestrator()
+            
+            # Create a wrapper service for the direct orchestrator to maintain consistent API
+            from pythonformer.core.services.inference import ParallelInferenceService
+            self._inference_service = ParallelInferenceService(
+                llm_client=self.config.get_llm_client(),
+                default_model=self.config.main_model,
+                default_temperature=self.config.main_temperature,
+                default_max_tokens=self.config.main_max_tokens,
+                data_inserter=self.data_inserter
+            )
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Failed to initialize Inference: %s", exc)
+            self._orchestrator = None
+            self._inference_service = None
+
+    async def generate(self, limit: Optional[int] = None) -> EnvironmentRunSummary:
+        """Run the environment over tasks selected by :meth:`load_tasks`."""
+
+        await self.setup()
+        try:
+            tasks = list(self.load_tasks(limit))
+            results = await self._run_tasks(tasks)
+            successful = sum(1 for r in results if r and r.success)
+            failed = sum(1 for r in results if not r or not r.success)
+            return EnvironmentRunSummary(
+                environment=self.name,
+                total_tasks=len(tasks),
+                successful=successful,
+                failed=failed,
+                stats=self.stats,
+                results=[r for r in results if r],
+            )
+        finally:
+            await self.finalize()
+
+    async def _run_tasks(self, tasks: Sequence[Task]) -> List[Optional[TrajectoryResult]]:
+        semaphore = asyncio.Semaphore(self.max_parallel_rollouts)
+
+        async def _run(task: Task) -> Optional[TrajectoryResult]:
+            async with semaphore:
+                try:
+                    result = await self.run_task(task)
+                    self.stats.record(result)
+                    return result
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("Task %s failed: %s", task.id, exc)
+                    return None
+
+        return list(await asyncio.gather(*[_run(task) for task in tasks]))
+
+    # ---------------------------------------------------------------------
+    # Inference utilities
+    # ---------------------------------------------------------------------
+    async def generate_response(
+        self,
+        *,
+        messages: List[Dict[str, str]],
+        system_prompt: str,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        """Shared helper for subclasses to invoke the main LLM."""
+
+        if self._inference_service is None:
+            raise EnvironmentError("Inference service is not available")
+
+        response = await self._inference_service.generate(
+            messages=messages,
+            system_prompt=system_prompt,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens
+        )
+
+        return response
+
+    # ---------------------------------------------------------------------
+    # Reward + verification hooks
+    # ---------------------------------------------------------------------
+    def compute_reward(
+        self,
+        result: TrajectoryResult,
+        *,
+        answer_correct: Optional[bool] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not self.enable_rewards or not self._reward_function:
+            return None
+        metrics = TrajectoryMetrics(
+            answer_correct=answer_correct,
+            num_turns=len(result.turns),
+            num_code_blocks=result.num_code_blocks,
+            num_errors=result.num_errors,
+            max_turns=self.config.repl.max_turns,
+            intermediate_rewards=result.step_rewards,
+            success=result.success,
+        )
+        reward_result = self._reward_function.compute(metrics)
+        result.total_reward = reward_result.get("total_reward", result.total_reward)
+        final_step = reward_result.get("final_step_reward")
+        if final_step is not None:
+            result.step_rewards.append(final_step)
+        return reward_result.get("metadata")
+
+    def verify_answer(self, result: TrajectoryResult, task: Task) -> Optional[bool]:
+        """Optional hook for subclasses to validate final answers."""
+
+        return None
+
+    # ---------------------------------------------------------------------
+    # REPL helpers (optional default implementation)
+    # ---------------------------------------------------------------------
+    @asynccontextmanager
+    async def repl_session(
+        self,
+        *,
+        context: Optional[str] = None,
+        enable_bash: bool = False,
+        sub_agent_config: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[Union[REPLClient, SandboxSession]]:
+        # Use injected sandbox service if available
+        if self.services and self.services.sandbox:
+            session_id = self.services.sandbox.create_session(
+                context=context,
+                max_output_chars=self.config.repl.max_output_chars,
+                sub_agent_config=sub_agent_config,
+                enable_bash=enable_bash,
+            )
+            try:
+                yield SandboxSession(self.services.sandbox, session_id)
+            finally:
+                self.services.sandbox.delete_session(session_id)
+            return
+
+        # Fallback to legacy REPLClient
+        if REPLClient is None:
+            raise EnvironmentError("REPLClient is not available")
+
+        client = REPLClient(server_url=self.config.repl.server_url)
+        client.create_session(
+            context=context,
+            max_output_chars=self.config.repl.max_output_chars,
+            sub_agent_config=sub_agent_config,
+            enable_bash=enable_bash,
+        )
+        try:
+            yield client
+        finally:
+            client.delete_session()
+
+    # ------------------------------------------------------------------
+    # Response parsing utilities (ported from legacy pipeline)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_python_blocks(text: str) -> List[str]:
+        return parsers.extract_python_blocks(text)
+
+    @staticmethod
+    def _extract_boxed_answers(text: str) -> List[str]:
+        return parsers.extract_boxed_answers(text)
+
+    @staticmethod
+    def _extract_final_answer(text: str) -> Optional[str]:
+        return parsers.extract_final_answer(text)
+
+    @staticmethod
+    def _has_hallucinated_repl(text: str) -> bool:
+        return parsers.has_hallucinated_repl(text)
+
+    async def run(self, limit: Optional[int] = None) -> EnvironmentRunSummary:
+        """Run the environment on a batch of tasks."""
+        await self.setup()
+        tasks = list(self.load_tasks(limit))
+        
+        if self.config.debug and tasks:
+            task = tasks[0]
+            print_task_start(task.id, task.prompt, getattr(task, 'expected_answer', None))
+            print_messages([{"role": "system", "content": self.build_system_prompt(task)},
+                           {"role": "user", "content": self.format_initial_message(task)}],
+                           title="Initial Messages", truncate=False)
+        
+        # Run tasks in parallel
+        results = await self._run_tasks(tasks)
+        
+        # Filter out None results and handle persistence
+        valid_results = [r for r in results if r is not None]
+        
+        async def persist_result(task: Task, result: TrajectoryResult):
+            if not self.data_inserter:
+                return
+                
+            trajectory_id = await self.data_inserter.insert_trajectory(
+                result=result,
+                task_id=task.id,
+                env_name=self.name,
+                metadata={"environment": self.name, "model": self.config.main_model}
+            )
+            
+            # Insert ShareGPT dataset if enabled
+            if self.config.dataset.output_sharegpt:
+                conversations = [{"from": "system", "value": result.system_prompt}]
+                for turn in result.turns:
+                    role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
+                    conversations.append({
+                        "from": role_map.get(turn.role, "unknown"),
+                        "value": turn.content
+                    })
+                
+                await self.data_inserter.insert_sharegpt_dataset(
+                    task_id=task.id,
+                    conversations=conversations,
+                    metadata={
+                        "env": self.name,
+                        "success": result.success,
+                        "final_answer": result.final_answer,
+                        "num_code_blocks": result.num_code_blocks
+                    }
+                )
+
+        # Bulk persist results
+        if self.data_inserter:
+            persist_coros = []
+            for task, result in zip(tasks, results):
+                if result:
+                    persist_coros.append(persist_result(task, result))
+            if persist_coros:
+                await asyncio.gather(*persist_coros)
+
+        return EnvironmentRunSummary(
+            environment=self.name,
+            total_tasks=len(tasks),
+            successful=sum(1 for r in valid_results if r.success),
+            failed=sum(1 for r in valid_results if not r.success),
+            num_errors=sum(1 for r in valid_results if not r.success),
+            stats=self.stats,
+            results=valid_results,
+        )
+
+
+def register_environment(
+    *,
+    name: Optional[str] = None,
+    env_type: Optional[EnvironmentType] = None,
+) -> Callable[[Type[EnvT]], Type[EnvT]]:
+    """Convenience decorator that proxies to the global registry."""
+
+    return ENVIRONMENTS.register(name=name, env_type=env_type)
+
+
+__all__ = [
+    "Environment",
+    "EnvironmentError",
+    "EnvironmentRegistry",
+    "EnvironmentRunSummary",
+    "Task",
+    "TrajectoryState",
+    "ENVIRONMENTS",
+    "register_environment",
+]
+
+Environment.model_rebuild()
+TrajectoryState.model_rebuild()
+EnvironmentRunSummary.model_rebuild()

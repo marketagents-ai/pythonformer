@@ -1,0 +1,249 @@
+"""OOLONG long-context environment implementation."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence
+
+from datasets import load_dataset
+
+from ..config import (
+    DatasetSettings,
+    EnvConfig,
+    EnvironmentType,
+    LLMClientType,
+    REPLSettings,
+    SubLLMSettings,
+)
+from ..environment import Environment, EnvironmentError, Task, register_environment
+
+
+INSTRUCTIONS = (
+    "<instructions>\n"
+    "Strategy for long-context information retrieval:\n"
+    "1. Split the context into manageable chunks with overlap.\n"
+    "2. Use Python tools (regex, counters, parsing) to narrow search targets.\n"
+    "3. Leverage sub_agent() for semantic questions on individual chunks.\n"
+    "4. Aggregate evidence programmatically before giving the final answer.\n"
+    "</instructions>"
+)
+
+CONTEXT_FILENAME = "context.txt"
+CONTEXT_CHUNK_SIZE = 10_000
+
+
+DEFAULT_OOLONG_CONFIG = EnvConfig(
+    name="oolong",
+    main_model="Hermes-4-405B",
+    main_client=LLMClientType.LITELLM,
+    main_temperature=0.7,
+    main_max_tokens=4096,
+    repl=REPLSettings(
+        server_url="http://localhost:5003",
+        max_output_chars=8192,
+        max_output_lines=500,
+        timeout_seconds=180,
+        max_turns=10,
+    ),
+    sub_llm=SubLLMSettings(
+        model="Hermes-4-70B",
+        client=LLMClientType.LITELLM,
+        max_parallel=8,
+        timeout_seconds=60,
+        max_tokens=2048,
+        temperature=0.3,
+    ),
+    dataset=DatasetSettings(
+        environment=EnvironmentType.OOLONG,
+        dataset_name="oolongbench/oolong-real",
+        dataset_config="dnd",
+        dataset_split="validation",
+        field_mapping={
+            "id": "id",
+            "prompt": "question",
+            "expected_answer": "answer",
+            "context": "context_window_text",
+        },
+        batch_size=4,
+        limit=None,
+        include_instructions=True,
+        output_dir="outputs/pythonformer_oolong",
+        output_sharegpt=True,
+        mask_observations=False,
+        enable_rewards=False,
+        reward_function="simple",
+    ),
+    debug=False,
+)
+
+
+@register_environment(name="oolong", env_type=EnvironmentType.OOLONG)
+class OolongEnv(Environment):
+    """Long-context environment for OOLONG benchmark datasets."""
+
+    name: str = "oolong"
+    default_config: ClassVar[EnvConfig] = DEFAULT_OOLONG_CONFIG
+
+    def __init__(self, *, config: Optional[EnvConfig] = None, **data: Any) -> None:  # type: ignore[override]
+        if config is None:
+            config = self.default_config.model_copy(deep=True)
+        elif isinstance(config, dict):
+            config = EnvConfig(**config)
+
+        data["config"] = config
+        super().__init__(**data)
+
+    # ------------------------------------------------------------------
+    # Dataset handling
+    # ------------------------------------------------------------------
+    def _load_dataset(self) -> Iterable[Dict[str, Any]]:
+        cfg = self.config.dataset
+        if not cfg.dataset_name:
+            raise EnvironmentError("OolongEnv requires dataset.dataset_name to be set")
+
+        try:
+            if cfg.dataset_config:
+                ds = load_dataset(
+                    cfg.dataset_name,
+                    cfg.dataset_config,
+                    split=cfg.dataset_split,
+                    streaming=True,
+                )
+            else:
+                ds = load_dataset(cfg.dataset_name, split=cfg.dataset_split, streaming=True)
+            
+            if cfg.dataset_seed is not None:
+                ds = ds.shuffle(seed=cfg.dataset_seed, buffer_size=1)
+                
+            return ds
+        except ImportError as exc:  # pragma: no cover - dependency missing
+            raise EnvironmentError("datasets package is required for OolongEnv") from exc
+        except Exception as exc:  # pragma: no cover - surface dataset errors
+            raise EnvironmentError(f"Failed to load dataset '{cfg.dataset_name}': {exc}") from exc
+
+    def load_tasks(self, limit: Optional[int] = None) -> Sequence[Task]:  # type: ignore[override]
+        cfg = self.config.dataset
+        dataset_limit = limit or cfg.limit
+        mapping = cfg.field_mapping
+        records = self._load_dataset()
+
+        tasks: List[Task] = []
+        seen = 0
+        id_field = mapping.get("id")
+        prompt_field = mapping.get("prompt") or "prompt"
+        expected_field = mapping.get("expected_answer")
+        context_field = mapping.get("context")
+
+        for record in records:
+            if dataset_limit is not None and seen >= dataset_limit:
+                break
+
+            task_id = record.get(id_field) if id_field else record.get("id") or str(seen)
+            prompt = record.get(prompt_field)
+
+            if not prompt:
+                continue
+
+            context_value = record.get(context_field) if context_field else None
+            context_text = str(context_value) if context_value else None
+            expected_answer = record.get(expected_field) if expected_field else None
+
+            metadata = {
+                k: v
+                for k, v in record.items()
+                if k not in {id_field, prompt_field, context_field}
+            }
+            if expected_answer is not None:
+                metadata["expected_answer"] = expected_answer
+            if context_text is not None:
+                metadata["context_length"] = len(context_text)
+
+            tasks.append(
+                Task(
+                    id=str(task_id),
+                    prompt=str(prompt),
+                    context=context_text,
+                    metadata=metadata,
+                )
+            )
+            seen += 1
+
+        return tasks
+
+    # ------------------------------------------------------------------
+    # Behaviour hooks
+    # ------------------------------------------------------------------
+    def format_initial_message(self, task: Task) -> str:
+        prompt = task.prompt
+        if not task.context:
+            return prompt
+
+        context_length = len(task.context)
+        file_descriptor = self._format_context_file_descriptor(context_length)
+        return f"{prompt}{file_descriptor}"
+
+    def prepare_repl_context(self, task: Task) -> Optional[str]:  # type: ignore[override]
+        # Provide context so our overridden session can upload it manually.
+        return task.context
+
+    def get_environment_instructions(self, task: Task) -> str:
+        if not self.config.dataset.include_instructions:
+            return ""
+        return INSTRUCTIONS
+
+    @staticmethod
+    def _format_context_file_descriptor(context_length: int) -> str:
+        return (
+            f"\n\n<file name=\"{CONTEXT_FILENAME}\" type=\"txt\" chars=\"{context_length}\">\n"
+            "[Content saved to workspace - use read_file('context.txt') to load]\n"
+            "</file>"
+        )
+
+    @staticmethod
+    def _generate_context_write_snippets(context: str) -> List[str]:
+        snippets: List[str] = []
+        for index in range(0, len(context), CONTEXT_CHUNK_SIZE):
+            chunk = context[index : index + CONTEXT_CHUNK_SIZE]
+            mode = "w" if index == 0 else "a"
+            escaped_chunk = (
+                chunk.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+            )
+            snippets.append(
+                f"with open('{CONTEXT_FILENAME}', '{mode}') as f:\n"
+                f"    f.write('{escaped_chunk}')"
+            )
+        return snippets
+
+    def _upload_context_to_workspace(self, repl, context: Optional[str]) -> None:
+        if not context:
+            return
+
+        for snippet in self._generate_context_write_snippets(context):
+            if self.config.debug:
+                print(f"[DEBUG] Executing snippet:\n{snippet}")
+            result = repl.execute(snippet)
+            if result.error:
+                raise EnvironmentError(f"Failed to upload context chunk: {result.error}")
+
+    @asynccontextmanager
+    async def repl_session(  # type: ignore[override]
+        self,
+        *,
+        context: Optional[str] = None,
+        enable_bash: bool = False,
+        sub_agent_config: Optional[Dict[str, Any]] = None,
+    ):
+        context_text = context
+        async with super().repl_session(
+            context=None,
+            enable_bash=enable_bash,
+            sub_agent_config=sub_agent_config,
+        ) as repl:
+            self._upload_context_to_workspace(repl, context_text)
+            yield repl
+
+
+__all__ = ["OolongEnv", "DEFAULT_OOLONG_CONFIG"]
