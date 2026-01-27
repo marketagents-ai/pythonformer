@@ -92,6 +92,14 @@ class SandboxSession:
     def execute_bash(self, code: str, timeout: Optional[int] = None) -> "ExecutionResult":
         return self.service.execute_bash(code, timeout=timeout, session_id=self.session_id)
 
+    @property
+    def state(self) -> Any:
+        """Get the current state of the sandbox session."""
+        try:
+            return self.service.get_session_state(self.session_id)
+        except Exception:
+            return None
+
 
 class EnvironmentError(RuntimeError):
     """Raised when an environment encounters a non-recoverable issue."""
@@ -433,94 +441,112 @@ class Environment(BaseModel, ABC):
         total_reward = 0.0
         num_errors = 0
         num_code_blocks = 0
-        final_answer_text: Optional[str] = None
+        final_answer_text = None
 
         sub_agent_config = self.build_sub_agent_config()
+        
+        session_id = None
+        sandbox_state = None
 
         async with self.repl_session(
             context=self.prepare_repl_context(task),
             sub_agent_config=sub_agent_config,
             enable_bash=self.enable_bash_for_task(task),
         ) as repl:
-            for _ in range(self.config.repl.max_turns):
-                response = await self.generate_response(messages=messages, system_prompt=system_prompt)
-                if not response:
-                    break
-
-                if parsers.has_hallucinated_repl(response):
-                    response = parsers.strip_hallucinated_repl(response)
-
-                final_answer = parsers.extract_final_answer(response)
-                code_blocks = parsers.extract_code_blocks(response)
-
-                if final_answer and code_blocks:
-                    response = parsers.strip_final_answer(response)
-                    final_answer = None
-
-                if final_answer and num_code_blocks == 0:
-                    continue
-
-                turns.append(Turn(role="assistant", content=response))
-                messages.append({"role": "assistant", "content": response})
-
-                if final_answer and num_code_blocks > 0:
-                    final_answer_text = final_answer
-                    break
-
-                if not code_blocks:
-                    accepted = self.accept_response_without_code(response, num_code_blocks=num_code_blocks)
-                    if accepted is not None:
-                        final_answer_text = accepted
+            session_id = getattr(repl, "session_id", None)
+            try:
+                for _ in range(self.config.repl.max_turns):
+                    response = await self.generate_response(messages=messages, system_prompt=system_prompt)
+                    if not response:
                         break
-                    
-                    # Prompt assistant to provide code if it just talked without action
-                    messages.append({"role": "user", "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished."})
-                    continue
 
-                for block_type, code in code_blocks:
-                    if block_type not in ("python", "bash"):
+                    if parsers.has_hallucinated_repl(response):
+                        response = parsers.strip_hallucinated_repl(response)
+
+                    final_answer = parsers.extract_final_answer(response)
+                    code_blocks = parsers.extract_code_blocks(response)
+
+                    if final_answer and code_blocks:
+                        response = parsers.strip_final_answer(response)
+                        final_answer = None
+
+                    if final_answer and num_code_blocks == 0:
                         continue
 
-                    # Pretty print code block in debug mode
-                    if self.config.debug:
-                        print_code_block(code, language=block_type)
+                    turns.append(Turn(role="assistant", content=response))
+                    messages.append({"role": "assistant", "content": response})
 
-                    if block_type == "python":
-                        execution = repl.execute(code)
-                    elif block_type == "bash":
-                        execution = repl.execute_bash(code)
-                    
-                    num_code_blocks += 1
+                    if final_answer and num_code_blocks > 0:
+                        final_answer_text = final_answer
+                        break
 
-                    reward = getattr(execution, "reward", 0.0) or 0.0
-                    step_rewards.append(reward)
-                    total_reward += reward
-                    if getattr(execution, "error", None):
-                        num_errors += 1
+                    if not code_blocks:
+                        accepted = self.accept_response_without_code(response, num_code_blocks=num_code_blocks)
+                        if accepted is not None:
+                            final_answer_text = accepted
+                            break
+                        
+                        # Prompt assistant to provide code if it just talked without action
+                        messages.append({"role": "user", "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished."})
+                        continue
 
-                    tool_response = self.format_tool_response(execution, code)
-                    turns.append(Turn(role="tool", content=tool_response, code=code))
-                    messages.append({"role": "tool", "content": tool_response})
+                    for block_type, code in code_blocks:
+                        if block_type not in ("python", "bash"):
+                            continue
 
-                    # Pretty print REPL output in debug mode
-                    if self.config.debug:
-                        print_repl_output(
-                            output=execution.output,
-                            error=getattr(execution, "error", None),
-                            execution_time_ms=getattr(execution, "execution_time_ms", 0),
-                            truncated=getattr(execution, "truncated", False)
-                        )
-                        if getattr(execution, "sub_agent_calls", None):
-                            print_sub_agent_calls([{"task": c.task, "response": c.response} for c in execution.sub_agent_calls])
-                            
-                        if getattr(execution, "state_formatted", None) and execution.state_formatted != "(empty state)":
-                            print_state(execution.state_formatted)
+                        # Pretty print code block in debug mode
+                        if self.config.debug:
+                            print_code_block(code, language=block_type)
 
-            else:
-                final_answer_text = None
+                        if block_type == "python":
+                            execution = repl.execute(code)
+                        elif block_type == "bash":
+                            execution = repl.execute_bash(code)
+                        
+                        num_code_blocks += 1
 
+                        reward = getattr(execution, "reward", 0.0) or 0.0
+                        step_rewards.append(reward)
+                        total_reward += reward
+                        if getattr(execution, "error", None):
+                            num_errors += 1
+
+                        tool_response = self.format_tool_response(execution, code)
+                        turns.append(Turn(
+                            role="tool", 
+                            content=tool_response, 
+                            code=code,
+                            execution=execution
+                        ))
+                        messages.append({"role": "tool", "content": tool_response})
+
+                        # Pretty print REPL output in debug mode
+                        if self.config.debug:
+                            print_repl_output(
+                                output=execution.output,
+                                error=getattr(execution, "error", None),
+                                execution_time_ms=getattr(execution, "execution_time_ms", 0),
+                                truncated=getattr(execution, "truncated", False)
+                            )
+                            if getattr(execution, "sub_agent_calls", None):
+                                print_sub_agent_calls([{"task": c.task, "response": c.response} for c in execution.sub_agent_calls])
+                                
+                            if getattr(execution, "state_formatted", None) and execution.state_formatted != "(empty state)":
+                                print_state(execution.state_formatted)
+
+            except Exception as e:
+                logger.error(f"Error in task rollout {task.id}: {e}", exc_info=True)
+                if not final_answer_text:
+                    final_answer_text = f"Error during rollout: {str(e)}"
+            
+            finally:
+                # Capture final sandbox state
+                if 'repl' in locals() and repl:
+                    sandbox_state = getattr(repl, "state", None)
+
+        was_concluded = final_answer_text is not None
         result = TrajectoryResult(
-            success=final_answer_text is not None,
+            success=was_concluded,
             final_answer=final_answer_text or "",
             turns=turns,
             num_code_blocks=num_code_blocks,
@@ -528,6 +554,8 @@ class Environment(BaseModel, ABC):
             total_reward=total_reward,
             step_rewards=step_rewards,
             num_errors=num_errors,
+            session_id=str(session_id) if session_id is not None else None,
+            sandbox_state=sandbox_state,
         )
 
         answer_correct = self.evaluate_answer(task, result)
@@ -759,6 +787,17 @@ class Environment(BaseModel, ABC):
                 env_name=self.name,
                 metadata={"environment": self.name, "model": self.config.main_model}
             )
+            
+            # Record sandbox session if available
+            if result.session_id and result.sandbox_state:
+                try:
+                    await self.data_inserter.insert_sandbox_session(
+                        session_state=result.sandbox_state,
+                        environment=self.name,
+                        trajectory_id=trajectory_id
+                    )
+                except Exception as e:
+                    logging.getLogger("pythonformer.envs").error(f"Error recording sandbox session: {e}")
             
             # Insert ShareGPT dataset if enabled
             if self.config.dataset.output_sharegpt:
