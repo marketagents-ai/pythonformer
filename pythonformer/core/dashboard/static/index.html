@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <title>MarketAgents SQL Dashboard</title>
+    <title>Pythonformer Dashboard</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.27.1/plotly.min.js"></script>
     <link rel="stylesheet" href="/static/styles.css">
     <style>
@@ -60,31 +60,66 @@
         }
 
         .bubble {
-            padding: 12px 16px;
-            border-radius: 12px;
-            max-width: 90%;
-            line-height: 1.6;
-            font-size: 14px;
+            padding: 6px 10px;
+            border-radius: 6px;
+            max-width: 95%;
+            line-height: 1.4;
+            font-size: 13px;
             position: relative;
             box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+            word-break: break-word;
+        }
+
+        .bubble-content {
+            white-space: pre-wrap;
+            /* Preserve formatting only for content */
         }
 
         .role-label {
-            font-size: 11px;
-            color: #888;
-            margin-bottom: 4px;
+            font-size: 10px;
+            margin-bottom: 0px;
             text-transform: uppercase;
             letter-spacing: 0.5px;
             display: block;
+            opacity: 0.9;
+            font-weight: bold;
         }
 
+        .role-system .role-label {
+            color: #c62828;
+        }
+
+        /* Crimson */
+        .role-user .role-label,
+        .role-human .role-label {
+            color: #2e7d32;
+        }
+
+        /* Forest Green */
+        .role-assistant .role-label,
+        .role-gpt .role-label,
+        .role-model .role-label {
+            color: #1565c0;
+        }
+
+        /* Ocean Blue */
+        .role-tool .role-label,
+        .role-environment .role-label {
+            color: #37474f;
+        }
+
+        /* Slate */
+
         .role-system {
-            align-self: center;
-            background: #f8f9fa;
-            color: #666;
-            text-align: center;
+            align-self: flex-start;
+            background: #fffcf0;
+            color: #5d4037;
+            text-align: left;
             max-width: 100%;
-            border: 1px dashed #dee2e6;
+            border: 1px solid #ffeeba;
+            font-family: 'Roboto Mono', monospace;
+            font-size: 12px;
+            width: 100%;
         }
 
         .role-user,
@@ -100,20 +135,20 @@
         .role-gpt,
         .role-model {
             align-self: flex-start;
-            background: #f3e5f5;
-            color: #4a148c;
+            background: #f5f0ff;
+            color: #311b92;
             border-bottom-left-radius: 2px;
-            border: 1px solid #e1bee7;
+            border: 1px solid #d1c4e9;
         }
 
         .role-tool,
         .role-environment {
             align-self: flex-start;
-            background: #fff3e0;
-            color: #e65100;
+            background: #fcfcfc;
+            color: #212529;
             font-family: 'Roboto Mono', monospace;
             font-size: 12px;
-            border: 1px solid #ffe0b2;
+            border: 1px solid #eceff1;
             width: 100%;
         }
 
@@ -138,13 +173,82 @@
 
         /* Table Container for Sticky Header */
         .table-container {
-            max-height: 80vh;
-            /* Adjust based on your header/controls height */
+            max-height: 85vh;
             overflow: auto;
-            /* Handles both X and Y scroll */
             position: relative;
-            border: 1px solid #dee2e6;
+            background: #fff;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1);
+            border: 1px solid #e1e4e8;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: auto;
+            margin-bottom: 20px;
+        }
+
+        th {
+            background: #f1f3f5 !important;
+            color: #495057;
+            font-weight: 600;
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            padding: 12px 15px !important;
+            border-bottom: 2px solid #dee2e6 !important;
+            white-space: nowrap;
+            text-align: left;
+        }
+
+        td {
+            padding: 10px 15px !important;
+            border-bottom: 1px solid #f1f3f5 !important;
+            font-size: 13px;
+        }
+
+        /* Badge System */
+        .badge {
+            display: inline-block;
+            padding: 2px 6px;
             border-radius: 4px;
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .badge-success {
+            background: #d4edda;
+            color: #155724;
+            border: 1px solid #c3e6cb;
+        }
+
+        .badge-failure {
+            background: #f8d7da;
+            color: #721c24;
+            border: 1px solid #f5c6cb;
+        }
+
+        .badge-neutral {
+            background: #e9ecef;
+            color: #495057;
+            border: 1px solid #dee2e6;
+        }
+
+        .badge-id {
+            font-family: 'Roboto Mono', monospace;
+            background: #f1f3f5;
+            color: #6c757d;
+            font-weight: normal;
+            font-size: 10px;
+        }
+
+        /* Secondary text for UUIDs and timestamps */
+        .text-secondary {
+            color: #adb5bd;
+            font-size: 11px;
+            font-family: 'Roboto Mono', monospace;
         }
 
         /* Modal Styles */
@@ -333,47 +437,7 @@
             gap: 10px;
         }
 
-        .bubble {
-            padding: 10px 14px;
-            border-radius: 12px;
-            max-width: 80%;
-            line-height: 1.5;
-            font-size: 14px;
-            position: relative;
-        }
-
-        .role-user {
-            align-self: flex-end;
-            background-color: #007bff;
-            color: #fff;
-            border-bottom-right-radius: 2px;
-        }
-
-        .role-model,
-        .role-assistant {
-            align-self: flex-start;
-            background-color: #e9ecef;
-            color: #333;
-            border-bottom-left-radius: 2px;
-        }
-
-        .role-system {
-            align-self: center;
-            background-color: #fff3cd;
-            color: #856404;
-            max-width: 90%;
-            font-size: 12px;
-            border: 1px solid #ffeeba;
-        }
-
-        .role-label {
-            font-size: 10px;
-            font-weight: bold;
-            text-transform: uppercase;
-            margin-bottom: 4px;
-            display: block;
-            opacity: 0.8;
-        }
+        /* (Redundant definitions removed - consolidated above) */
 
         /* XML/Tag Highlighting */
         .xml-tag {
@@ -425,6 +489,16 @@
         .json-key {
             color: #a52a2a;
             font-weight: bold;
+        }
+
+        /* Contracted columns (ID, Date, Metadata keys) */
+        .cell-contract {
+            width: 120px;
+            max-width: 120px;
+            min-width: 120px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         /* Contracted columns (ID, Date, Metadata keys) */
@@ -523,6 +597,88 @@
 
         // ... (fetch functions same as before) ...
 
+        // Global presentation configuration
+        const HEADER_MAP = {
+            'task_id': 'Task ID',
+            'success': 'Success',
+            'total_reward': 'Reward',
+            'turn_index': 'Idx',
+            'execution_time_ms': 'Duration',
+            'num_code_blocks': 'Blocks',
+            'num_errors': 'Errors',
+            'final_answer': 'Final Answer',
+            'created_at': 'Created',
+            'state_formatted': 'State Summary',
+            'output': 'Output/Result'
+        };
+
+        const COLUMN_PRIORITY = [
+            'id', 'success', 'status', 'task_id', 'task', 'messages', 'conversations', 'content',
+            'output', 'final_answer', 'response', 'state_formatted',
+            'code', 'error', 'role', 'turn_index'
+        ];
+
+        // Helper to format technical data for the table view
+        function formatValueForTable(value, key) {
+            if (value === null || value === undefined) return '<span class="text-secondary">NULL</span>';
+
+            const lowerKey = key.toLowerCase();
+            const strVal = String(value);
+            const lowerVal = strVal.toLowerCase();
+
+            // 1. Success/Boolean Badging
+            if (typeof value === 'boolean' || lowerKey === 'success' || lowerKey === 'done') {
+                const isSuccess = strVal.toLowerCase() === 'true';
+                return `<span class="badge ${isSuccess ? 'badge-success' : 'badge-failure'}">${isSuccess ? 'PASS' : 'FAIL'}</span>`;
+            }
+
+            // 2. Enum/Status Coloring
+            const statusMap = {
+                'true': 'badge-success',
+                'false': 'badge-failure',
+                'passed': 'badge-success',
+                'failed': 'badge-failure',
+                'pass': 'badge-success',
+                'fail': 'badge-failure',
+                'running': 'badge-neutral',
+                'completed': 'badge-success'
+            };
+            if (statusMap[lowerVal]) {
+                return `<span class="badge ${statusMap[lowerVal]}">${strVal}</span>`;
+            }
+
+            // 3. UUID Truncation
+            if (typeof value === 'string' && /^[0-9a-f-]{36}$/i.test(value)) {
+                return `<span class="badge badge-id" title="${value}">${value.substring(0, 8)}...</span>`;
+            }
+
+            // 4. Date Formatting
+            if (lowerKey.includes('created') || lowerKey.includes('_at') || lowerKey.includes('time') || lowerKey.includes('date')) {
+                try {
+                    const date = new Date(value);
+                    if (!isNaN(date.getTime()) && strVal.length > 5) {
+                        return `<span class="text-secondary" title="${strVal}">${date.toLocaleString([], {
+                            year: 'numeric',
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit'
+                        })}</span>`;
+                    }
+                } catch (e) { }
+            }
+
+            // 5. Numbers/Rewards
+            if (typeof value === 'number') {
+                if (lowerKey.includes('reward')) return value.toFixed(4);
+                if (lowerKey === 'execution_time_ms') return (value / 1000).toFixed(2) + 's';
+                return value;
+            }
+
+            return escapeHtml(strVal);
+        }
+
         // Helper to escape HTML to prevent browser from parsing custom tags as elements
         function escapeHtml(unsafe) {
             if (!unsafe) return "";
@@ -568,11 +724,17 @@
 
         // REPLACEMENT START: populateTable and renderCellWithActions
 
-        function renderCellWithActions(data, fullJson, type) {
+        function renderCellWithActions(data, fullJson, type, key) {
             // type: 'conversation', 'json', 'text'
 
             // 1. Raw Data (Squashed) for Collapsed View
-            const rawData = (typeof data === 'string') ? data : JSON.stringify(data);
+            let displayRaw;
+            if (type === 'conversation' || type === 'json') {
+                displayRaw = escapeHtml(JSON.stringify(data));
+            } else {
+                // Use formatValueForTable for the short view to keep badges/colors
+                displayRaw = formatValueForTable(data, key);
+            }
 
             // 2. Pretty Data (Indented) for Expanded View
             const prettyData = (typeof data === 'string') ? data : JSON.stringify(data, null, 2);
@@ -602,18 +764,14 @@
             // We must FULLY escape the JSON before putting it in the DOM, otherwise <tags> get parsed as HTML and stripped.
             const safeContent = escapeHtml(fullJson);
 
-            // Escape HTML for display AND apply highlighting
-            // For the table cell view, we might just want clean text unless 'expanded'
-            const displayRaw = escapeHtml(rawData);
-
-            // For indented view (pretty), allow highlighting
-            const displayPretty = highlightXmlTags(escapeHtml(prettyData));
+            // Escape HTML for indented view (pretty), allow highlighting
+            const displayPrettyHTML = highlightXmlTags(escapeHtml(prettyData));
 
             return `
                 <div class="cell-wrapper">
                     <!-- Dual Views managed by CSS -->
                     <div class="cell-raw">${displayRaw}</div>
-                    <div class="cell-pretty">${displayPretty}</div>
+                    <div class="cell-pretty">${displayPrettyHTML}</div>
                     
                     <div class="cell-actions">
                         ${buttons}
@@ -727,15 +885,14 @@
                     else if (type === 'json' || type === 'text') td.classList.add('cell-medium');
 
                     if (value === null) {
-                        td.textContent = 'NULL';
+                        td.innerHTML = formatValueForTable(null, key);
                     } else if (typeof value === 'string' && isJSON(value)) {
                         const parsed = JSON.parse(value);
                         const isConv = isConversation(parsed);
                         const renderType = isConv ? 'conversation' : 'json';
-                        td.innerHTML = renderCellWithActions(parsed, value, renderType);
+                        td.innerHTML = renderCellWithActions(parsed, value, renderType, key);
                     } else {
-                        const strVal = String(value);
-                        td.innerHTML = renderCellWithActions(strVal, strVal, 'text');
+                        td.innerHTML = renderCellWithActions(value, String(value), 'text', key);
                     }
                     tr.appendChild(td);
                 });
@@ -886,8 +1043,8 @@
                     const role = (msg.role || msg.from || 'unknown').toLowerCase();
                     const content = msg.content || msg.value || JSON.stringify(msg);
 
-                    // 1. Ensure string
-                    let safeContent = String(content);
+                    // 1. Ensure string and TRIM to remove excessive ShareGPT newlines
+                    let safeContent = String(content).trim();
 
                     // 2. Escape HTML characters (so <python> becomes &lt;python&gt;)
                     safeContent = escapeHtml(safeContent);
@@ -895,15 +1052,9 @@
                     // 3. Highlight XML tags (turns &lt;python&gt; into <span...>...</span>)
                     safeContent = highlightXmlTags(safeContent);
 
-                    // 4. Convert newlines to <br> for display
-                    safeContent = safeContent.replace(/\n/g, '<br>');
+                    // 4. Convert newlines to <br> handled by CSS white-space: pre-wrap
 
-                    bubbles += `
-                        <div class="bubble role-${role}">
-                            <span class="role-label">${role}</span>
-                            <div>${safeContent}</div>
-                        </div>
-                    `;
+                    bubbles += `<div class="bubble role-${role}"><span class="role-label">${role}</span><div class="bubble-content">${safeContent}</div></div>`;
                 });
 
                 document.getElementById('modalTitle').innerHTML = '<span>💬</span> Conversational View';
