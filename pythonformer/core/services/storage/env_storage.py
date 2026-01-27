@@ -22,6 +22,7 @@ STORAGE_AVAILABLE = HAS_ASYNCPG
 
 from pythonformer.core.models.trajectory import TrajectoryResult, Turn, TrajectoryResultDB, TurnDB
 from pythonformer.core.models.execution import ExecutionResult, ExecutionResultDB
+from pythonformer.core.models.sandbox import SessionState, SandboxSessionDB
 from pythonformer.core.services.storage.storage import StorageService, StorageSession
 
 
@@ -80,8 +81,13 @@ class SQLStorageService(StorageService):
         If auto_provision is True, will attempt to start the database
         via Docker if connection fails initially.
         """
-        if self._is_initialized or self._db is None:
+        if self._is_initialized:
             return
+            
+        if self._db is None:
+            if not STORAGE_AVAILABLE:
+                raise RuntimeError("Database storage is unavailable: asyncpg not installed.")
+            raise RuntimeError("Database instance (_db) is None even though storage is available.")
             
         try:
             await self._db.initialize()
@@ -189,6 +195,14 @@ class SQLEnvStorageSession(StorageSession):
             db_turn.content, 
             db_turn.code
         )
+
+        # Store associated execution if present
+        if turn.execution:
+            logging.getLogger("pythonformer.storage").info(f"Storing execution for turn {turn.id}")
+            await self.store_execution(execution=turn.execution, turn_id=turn.id)
+        else:
+            logging.getLogger("pythonformer.storage").debug(f"No execution for turn {turn.id} (role={turn.role})")
+
         return turn.id
 
     async def store_execution(self, execution: ExecutionResult, turn_id: UUID) -> UUID:
@@ -232,6 +246,24 @@ class SQLEnvStorageSession(StorageSession):
             db_exec.iteration, db_exec.reward,
             db_exec.episode_state_json
         )
+
+        logging.getLogger("pythonformer.storage").info(f"Successfully stored execution {execution.id}")
+
+        # Store sub-agent calls if present
+        if execution.sub_agent_calls:
+            for call in execution.sub_agent_calls:
+                call_query = """
+                    INSERT INTO sub_agent_calls (execution_id, task, system_prompt, response)
+                    VALUES ($1, $2, $3, $4)
+                """
+                await self.service._db.execute(
+                    call_query,
+                    execution.id,
+                    call.task,
+                    call.system_prompt,
+                    call.response
+                )
+
         return execution.id
 
 
@@ -431,6 +463,76 @@ class EnvStorageService(SQLStorageService):
         except Exception as e:
             logging.getLogger("pythonformer.storage").error(f"Error inserting sharegpt dataset: {e}")
             return False
+
+    async def insert_sandbox_session(
+        self,
+        session_state: SessionState,
+        environment: Optional[str] = None,
+        trajectory_id: Optional[UUID] = None
+    ) -> UUID:
+        """Insert or update a sandbox session record."""
+        if self._db is None:
+            raise RuntimeError("Database unavailable")
+
+        db_session = SandboxSessionDB(
+            session_id=str(session_state.session_id),
+            status=session_state.status.value,
+            created_at=session_state.created_at,
+            ready_at=session_state.ready_at,
+            last_execution_at=session_state.last_execution_at,
+            completed_at=session_state.completed_at,
+            total_reward=session_state.metrics.total_reward,
+            total_executions=session_state.metrics.total_executions,
+            successful_executions=session_state.metrics.successful_executions,
+            failed_executions=session_state.metrics.failed_executions,
+            total_execution_time_ms=session_state.metrics.total_execution_time_ms,
+            environment=environment,
+            trajectory_id=trajectory_id
+        )
+        
+        # Set JSON fields via property setters
+        db_session.interpreter = session_state.interpreter.model_dump()
+        db_session.episode = session_state.episode.model_dump()
+        # config is not directly in SessionState but we can pass it if needed, 
+        # for now use empty dict or extracted if available
+        db_session.config = {} 
+
+        query = """
+            INSERT INTO sandbox_sessions (
+                session_id, status, created_at, ready_at, 
+                last_execution_at, completed_at, total_reward, 
+                total_executions, successful_executions, failed_executions, 
+                total_execution_time_ms, interpreter_json, episode_json, 
+                config_json, environment, trajectory_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            ON CONFLICT (id) DO UPDATE SET
+                status = EXCLUDED.status,
+                ready_at = EXCLUDED.ready_at,
+                last_execution_at = EXCLUDED.last_execution_at,
+                completed_at = EXCLUDED.completed_at,
+                total_reward = EXCLUDED.total_reward,
+                total_executions = EXCLUDED.total_executions,
+                successful_executions = EXCLUDED.successful_executions,
+                failed_executions = EXCLUDED.failed_executions,
+                total_execution_time_ms = EXCLUDED.total_execution_time_ms,
+                interpreter_json = EXCLUDED.interpreter_json,
+                episode_json = EXCLUDED.episode_json,
+                updated_at = CURRENT_TIMESTAMP
+            RETURNING id
+        """
+        
+        result = await self._db.fetch_one(
+            query,
+            db_session.session_id, db_session.status, db_session.created_at,
+            db_session.ready_at, db_session.last_execution_at,
+            db_session.completed_at, db_session.total_reward,
+            db_session.total_executions, db_session.successful_executions,
+            db_session.failed_executions, db_session.total_execution_time_ms,
+            db_session.interpreter_json, db_session.episode_json,
+            db_session.config_json, db_session.environment,
+            db_session.trajectory_id
+        )
+        return result["id"]
 
 
 __all__ = [

@@ -104,3 +104,29 @@ CREATE TABLE IF NOT EXISTS sharegpt_datasets (
     metadata JSONB,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Sandbox sessions table for tracking container lifecycle
+CREATE TABLE IF NOT EXISTS sandbox_sessions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    session_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    ready_at TIMESTAMP WITH TIME ZONE,
+    last_execution_at TIMESTAMP WITH TIME ZONE,
+    completed_at TIMESTAMP WITH TIME ZONE,
+    total_reward DOUBLE PRECISION DEFAULT 0.0,
+    total_executions INTEGER DEFAULT 0,
+    successful_executions INTEGER DEFAULT 0,
+    failed_executions INTEGER DEFAULT 0,
+    total_execution_time_ms INTEGER DEFAULT 0,
+    interpreter_json TEXT DEFAULT '{}',
+    episode_json TEXT DEFAULT '{}',
+    config_json TEXT DEFAULT '{}',
+    environment TEXT,
+    trajectory_id UUID,
+    updated_at TIMESTAMP WITH TIME ZONE
+);
+
+CREATE INDEX IF NOT EXISTS idx_sandbox_sessions_session_id ON sandbox_sessions(session_id);
+CREATE INDEX IF NOT EXISTS idx_sandbox_sessions_environment ON sandbox_sessions(environment);
+CREATE INDEX IF NOT EXISTS idx_sandbox_sessions_trajectory_id ON sandbox_sessions(trajectory_id);
