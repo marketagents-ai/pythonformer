@@ -1,18 +1,32 @@
-"""Sandbox service implementations.
+"""REPL sandbox service implementation.
 
-This module provides SandboxService implementations that wrap code execution backends.
+Provides SandboxService implementations that use HTTP-based REPL servers
+for code execution. This implementation is environment-agnostic and can
+be used across different task types (math, long-context, etc.).
 """
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional
-from pydantic import ConfigDict
 
+from pydantic import ConfigDict, Field, PrivateAttr
 
 from pythonformer.core.models.execution import ExecutionResult
 from .client import REPLClient
-from .sandbox import SandboxService
+from .sandbox import SandboxService, SandboxNotReadyError
+from pythonformer.core.models.sandbox import (
+    SandboxConfig,
+    SessionConfig,
+    SessionState,
+    SessionStatus,
+    InterpreterState,
+    ExecutionMetrics,
+)
+
+
+logger = logging.getLogger(__name__)
 
 
 class REPLSandbox(SandboxService):
@@ -23,57 +37,71 @@ class REPLSandbox(SandboxService):
 
     Example:
         ```python
-        # Basic usage
-        service = REPLSandboxService(server_url="http://localhost:5003")
+        # Using new config-based initialization
+        config = SandboxConfig.for_math()
+        service = REPLSandbox(config=config)
+        
+        async with service.session(context="some data") as state:
+            result = service.execute("print('hello')")
+            print(f"Output: {result.output}")
+            print(f"Iteration: {state.episode.iteration}")
+        
+        # Legacy usage still supported
+        service = REPLSandbox(server_url="http://localhost:5003")
         service.create_session(context="some data")
         result = service.execute("print('hello')")
         service.delete_session()
-
-        # Context manager usage
-        with REPLSandboxService() as service:
-            service.create_session()
-            result = service.execute("print('hello')")
-        # Session auto-cleaned up
-
-        # Async context manager
-        service = REPLSandboxService()
-        async with service.session(context="data") as svc:
-            result = svc.execute("print('hello')")
         ```
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
+    
+    # Allow direct server_url for backward compatibility
+    server_url: str = Field(
+        default="http://localhost:5003",
+        description="URL of the REPL server"
+    )
 
-    _client: REPLClient
-    _current_session_id: Optional[str] = None
+    # Private state
+    _client: Optional[REPLClient] = PrivateAttr(default=None)
 
-    def __init__(self, server_url: str = "http://localhost:5003") -> None:
+    def __init__(self, **data: Any) -> None:
         """Initialize the sandbox service.
 
         Args:
-            server_url: URL of the REPL server
+            server_url: URL of the REPL server (for backward compatibility)
+            config: SandboxConfig instance (preferred)
         """
-        super().__init__()
-        self._client = REPLClient(server_url)
+        # Handle backward compatibility - server_url takes precedence
+        if "server_url" in data and "config" not in data:
+            data["config"] = SandboxConfig(server_url=data["server_url"])
+        elif "config" in data and "server_url" not in data:
+            data["server_url"] = data["config"].server_url
+        
+        super().__init__(**data)
+        self._client = REPLClient(self.server_url)
 
     @property
-    def session_id(self) -> Optional[str]:
-        """Get current session ID."""
-        return self._current_session_id
+    def client(self) -> REPLClient:
+        """Get the underlying REPL client."""
+        if self._client is None:
+            self._client = REPLClient(self.server_url)
+        return self._client
 
-    @property
-    def server_url(self) -> str:
-        """Get server URL."""
-        return self._client.server_url
+    # ========================================================================
+    # SandboxService Implementation
+    # ========================================================================
 
     def create_session(
         self,
         *,
         context: Optional[str] = None,
+        config_override: Optional[SessionConfig] = None,
+        # Legacy parameters for backward compatibility
         packages: Optional[List[str]] = None,
-        max_output_chars: int = 8192,
-        max_iterations: int = 30,
-        enable_bash: bool = False,
+        max_output_chars: Optional[int] = None,
+        max_iterations: Optional[int] = None,
+        enable_bash: Optional[bool] = None,
         sub_agent_config: Optional[Dict[str, Any]] = None,
         reward_config: Optional[Dict[str, float]] = None,
     ) -> str:
@@ -81,26 +109,67 @@ class REPLSandbox(SandboxService):
 
         Args:
             context: Optional large context to make available
-            packages: Python packages to pre-import
-            max_output_chars: Max output truncation limit
-            max_iterations: Max iterations before episode ends
-            enable_bash: Enable bash command execution
-            sub_agent_config: Config for sub-agent calls
-            reward_config: RL reward configuration
+            config_override: Override session configuration
+            packages: Python packages to pre-import (legacy)
+            max_output_chars: Max output truncation limit (legacy)
+            max_iterations: Max iterations (legacy)
+            enable_bash: Enable bash (legacy)
+            sub_agent_config: Sub-agent config (legacy)
+            reward_config: Reward config (legacy)
 
         Returns:
             Session ID
         """
-        self._current_session_id = self._client.create_session(
+        # Build effective configuration
+        cfg = self.get_effective_session_config(config_override)
+        
+        # Apply legacy overrides
+        effective_packages = packages if packages is not None else cfg.packages
+        effective_max_output = max_output_chars if max_output_chars is not None else cfg.max_output_chars
+        effective_max_iters = max_iterations if max_iterations is not None else cfg.max_iterations
+        effective_bash = enable_bash if enable_bash is not None else cfg.enable_bash
+        
+        # Build sub-agent config
+        effective_sub_agent = sub_agent_config
+        if effective_sub_agent is None and self.config.sub_agent.enabled:
+            effective_sub_agent = self.config.sub_agent.to_dict()
+        
+        # Build reward config
+        effective_rewards = reward_config
+        if effective_rewards is None:
+            effective_rewards = {
+                "on_success": self.config.rewards.on_success,
+                "on_iteration": self.config.rewards.on_iteration,
+                "on_error": self.config.rewards.on_error,
+                "on_failure": self.config.rewards.on_failure,
+            }
+        
+        # Create session via client
+        session_id = self.client.create_session(
             context=context,
-            packages=packages,
-            max_output_chars=max_output_chars,
-            max_iterations=max_iterations,
-            enable_bash=enable_bash,
-            sub_agent_config=sub_agent_config,
-            reward_config=reward_config,
+            packages=effective_packages,
+            max_output_chars=effective_max_output,
+            max_iterations=effective_max_iters,
+            enable_bash=effective_bash,
+            sub_agent_config=effective_sub_agent,
+            reward_config=effective_rewards,
         )
-        return self._current_session_id
+        
+        # Create session state
+        effective_cfg = SessionConfig(
+            packages=effective_packages or [],
+            max_output_chars=effective_max_output,
+            max_iterations=effective_max_iters,
+            enable_bash=effective_bash,
+        )
+        self._create_session_state(
+            session_id,
+            effective_cfg,
+            context_size=len(context) if context else 0,
+        )
+        
+        logger.debug(f"Created REPL session: {session_id}")
+        return session_id
 
     def execute(
         self, code: str, session_id: Optional[str] = None
@@ -114,7 +183,39 @@ class REPLSandbox(SandboxService):
         Returns:
             ExecutionResult with output, errors, state
         """
-        return self._client.execute(code, session_id or self._current_session_id)
+        sid = session_id or self._current_session_id
+        if not sid:
+            raise SandboxNotReadyError("No active session. Call create_session() first.")
+        
+        # Mark session as executing
+        state = self.get_session_state(sid)
+        if state:
+            state.mark_executing()
+        
+        # Execute via client
+        result = self.client.execute(code, sid)
+        
+        # Update session state
+        if state:
+            metrics = ExecutionMetrics(
+                execution_time_ms=result.execution_time_ms,
+                output_chars=len(result.output),
+                truncated=result.truncated,
+            )
+            
+            interpreter_state = InterpreterState.from_dict(result.state)
+            interpreter_state.files_created = result.files_created
+            
+            self.update_session_state(
+                sid,
+                interpreter=interpreter_state,
+                execution_metrics=metrics,
+                reward=result.reward,
+                done=result.done,
+                final_answer=result.final_answer,
+            )
+        
+        return result
 
     def execute_bash(
         self,
@@ -132,9 +233,12 @@ class REPLSandbox(SandboxService):
         Returns:
             ExecutionResult with output, errors
         """
-        return self._client.execute_bash(
-            code, timeout, session_id or self._current_session_id
-        )
+        sid = session_id or self._current_session_id
+        if not sid:
+            raise SandboxNotReadyError("No active session. Call create_session() first.")
+        
+        effective_timeout = timeout or self.config.timeouts.bash_seconds
+        return self.client.execute_bash(code, effective_timeout, sid)
 
     def get_state(self, session_id: Optional[str] = None) -> Dict[str, Any]:
         """Get current session state.
@@ -145,7 +249,10 @@ class REPLSandbox(SandboxService):
         Returns:
             Dictionary containing session state
         """
-        return self._client.get_state(session_id or self._current_session_id)
+        sid = session_id or self._current_session_id
+        if not sid:
+            return {}
+        return self.client.get_state(sid)
 
     def reset_session(self, session_id: Optional[str] = None) -> None:
         """Reset session to initial state.
@@ -153,7 +260,18 @@ class REPLSandbox(SandboxService):
         Args:
             session_id: Session ID (uses current session if not provided)
         """
-        self._client.reset_session(session_id or self._current_session_id)
+        sid = session_id or self._current_session_id
+        if not sid:
+            return
+        
+        self.client.reset_session(sid)
+        
+        # Reset local state tracking
+        state = self.get_session_state(sid)
+        if state:
+            state.interpreter = InterpreterState()
+            state.episode = type(state.episode)(max_iterations=state.episode.max_iterations)
+            state.metrics = type(state.metrics)()
 
     def delete_session(self, session_id: Optional[str] = None) -> None:
         """Delete session and cleanup resources.
@@ -161,10 +279,13 @@ class REPLSandbox(SandboxService):
         Args:
             session_id: Session ID (uses current session if not provided)
         """
-        target_id = session_id or self._current_session_id
-        self._client.delete_session(target_id)
-        if target_id == self._current_session_id:
-            self._current_session_id = None
+        sid = session_id or self._current_session_id
+        if not sid:
+            return
+        
+        self.client.delete_session(sid)
+        self._cleanup_session_state(sid)
+        logger.debug(f"Deleted REPL session: {sid}")
 
     def health_check(self) -> bool:
         """Check if the REPL server is healthy.
@@ -172,7 +293,11 @@ class REPLSandbox(SandboxService):
         Returns:
             True if healthy, False otherwise
         """
-        return self._client.health_check()
+        return self.client.health_check()
+
+    # ========================================================================
+    # Additional Methods
+    # ========================================================================
 
     def execute_stateless(
         self, code: str, context: Optional[str] = None
@@ -189,15 +314,19 @@ class REPLSandbox(SandboxService):
         Returns:
             ExecutionResult
         """
-        return self._client.execute_stateless(code, context)
+        return self.client.execute_stateless(code, context)
 
-    def __enter__(self) -> "REPLSandboxService":
+    # ========================================================================
+    # Context Managers (override for sync support)
+    # ========================================================================
+
+    def __enter__(self) -> "REPLSandbox":
         """Context manager entry."""
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
         """Context manager exit - cleanup session."""
-        self.delete_session()
+        self.cleanup_all_sessions()
         return False
 
     @asynccontextmanager
@@ -205,38 +334,35 @@ class REPLSandbox(SandboxService):
         self,
         *,
         context: Optional[str] = None,
+        config_override: Optional[SessionConfig] = None,
+        # Legacy parameters
         packages: Optional[List[str]] = None,
         max_output_chars: int = 8192,
         max_iterations: int = 30,
         enable_bash: bool = False,
         sub_agent_config: Optional[Dict[str, Any]] = None,
         reward_config: Optional[Dict[str, float]] = None,
-    ) -> AsyncIterator["REPLSandboxService"]:
+    ) -> AsyncIterator[SessionState]:
         """Async context manager for session lifecycle.
 
-        Creates a session, yields self for operations, then cleans up.
-
-        Example:
-            ```python
-            service = REPLSandboxService()
-            async with service.session(context="data") as svc:
-                result = svc.execute("print('hello')")
-            ```
+        Creates a session, yields session state, then cleans up.
 
         Args:
             context: Optional context
-            packages: Packages to import
-            max_output_chars: Output limit
-            max_iterations: Max iterations
-            enable_bash: Enable bash
-            sub_agent_config: Sub-agent config
-            reward_config: Reward config
+            config_override: Override session configuration
+            packages: Packages to import (legacy)
+            max_output_chars: Output limit (legacy)
+            max_iterations: Max iterations (legacy)
+            enable_bash: Enable bash (legacy)
+            sub_agent_config: Sub-agent config (legacy)
+            reward_config: Reward config (legacy)
 
         Yields:
-            Self for executing code
+            SessionState for the active session
         """
-        self.create_session(
+        session_id = self.create_session(
             context=context,
+            config_override=config_override,
             packages=packages,
             max_output_chars=max_output_chars,
             max_iterations=max_iterations,
@@ -245,12 +371,17 @@ class REPLSandbox(SandboxService):
             reward_config=reward_config,
         )
         try:
-            yield self
+            state = self.get_session_state(session_id)
+            if state:
+                state.mark_ready()
+            yield state or SessionState()
         finally:
-            self.delete_session()
+            self.delete_session(session_id)
 
 
+# Legacy alias for backward compatibility
+REPLSandboxService = REPLSandbox
 
 REPLSandbox.model_rebuild()
 
-__all__ = ["REPLSandbox"]
+__all__ = ["REPLSandbox", "REPLSandboxService"]

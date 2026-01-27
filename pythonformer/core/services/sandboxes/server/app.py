@@ -156,6 +156,7 @@ def create_session():
     max_output = data.get("max_output_chars", MAX_OUTPUT_CHARS)
     max_iterations = data.get("max_iterations", 30)
     enable_bash = data.get("enable_bash", False)  # Disabled by default
+    context = data.get("context")
     
     # Sub-agent config (passed from pipeline config)
     sub_agent_config = data.get("sub_agent_config", {})
@@ -163,7 +164,7 @@ def create_session():
     # RL reward config (optional)
     reward_config = data.get("reward_config", {})
     
-    session_id = str(uuid.uuid4())[:8]
+    # session_id already set above
     
     sandbox = PythonSandbox(
         max_output_chars=max_output,
