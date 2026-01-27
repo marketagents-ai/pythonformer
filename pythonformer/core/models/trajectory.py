@@ -15,6 +15,9 @@ import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from pythonformer.core.models.execution import ExecutionResult
 
 from pydantic import Field
 
@@ -39,6 +42,7 @@ class Turn(Entity):
     content: str = Field(..., description="Message content")
     code: Optional[str] = Field(default=None, description="Code extracted from this turn")
     turn_index: int = Field(default=0, description="Position in trajectory (0-indexed)")
+    execution: Optional[Any] = Field(default=None, description="Execution result if this was a tool turn")
 
 
 class TurnDB(DBEntity, table=True):
@@ -84,6 +88,10 @@ class TrajectoryResult(Entity):
     # Model tracking
     model_name: Optional[str] = Field(default=None, description="LLM model used")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Flexible metadata")
+    
+    # Sandbox tracking
+    session_id: Optional[str] = Field(default=None, description="ID of the sandbox session used")
+    sandbox_state: Optional[Any] = Field(default=None, description="Final state of the sandbox session")
 
 
 class TrajectoryResultDB(DBEntity, table=True):

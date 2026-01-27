@@ -40,6 +40,26 @@ from pythonformer.core.models.tasks import (
     CodePatch,
 )
 
+# Sandbox models
+from pythonformer.core.models.sandbox import (
+    # Enums
+    SandboxBackend,
+    SessionStatus,
+    # Configuration
+    ResourceConfig,
+    TimeoutConfig,
+    RewardConfig,
+    SubAgentConfig,
+    SessionConfig,
+    SandboxConfig,
+    # State
+    ExecutionMetrics,
+    SessionMetrics,
+    InterpreterState,
+    EpisodeState,
+    SessionState,
+)
+
 
 __all__ = [
     # Entity base classes
@@ -67,4 +87,21 @@ __all__ = [
     "TaskMetadata",
     "TestResult",
     "CodePatch",
+    # Sandbox - Enums
+    "SandboxBackend",
+    "SessionStatus",
+    # Sandbox - Configuration
+    "ResourceConfig",
+    "TimeoutConfig",
+    "RewardConfig",
+    "SubAgentConfig",
+    "SessionConfig",
+    "SandboxConfig",
+    # Sandbox - State
+    "ExecutionMetrics",
+    "SessionMetrics",
+    "InterpreterState",
+    "EpisodeState",
+    "SessionState",
 ]
+
