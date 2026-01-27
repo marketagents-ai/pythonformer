@@ -4,115 +4,72 @@ A pipeline for generating interleaved reasoning + Python code training data usin
 
 ## Supported Environments
 
-Pythonformer supports multiple task types, each with specialized prompts and context management:
+Pythonformer uses a pluggable environment system. Each task type is isolated in its own environment with specialized task loaders, context management, and reward logic.
 
 | Environment | Description | Context Format | Use Case |
 |-------------|-------------|----------------|----------|
-| **math-python** | General problem-solving | Single context or none | Math, algorithms, data analysis |
-| **oolong** | Long-context analysis | Single large file (150K+ chars) | Document analysis, counting, aggregation |
-| **hotpotqa** | Multi-hop reasoning | Multiple document files | Cross-document reasoning, fact verification |
+| **math-python** | General problem-solving | Optional variable/file | Math, algorithms, data analysis |
+| **oolong** | Long-context analysis | Single large file (150K+) | Document analysis, aggregation |
+| **hotpotqa** | Multi-hop reasoning | Multiple document files | Cross-document reasoning |
 | **swe** | Software engineering | Repository at `/testbed` | Bug fixing, feature implementation |
 
-### Environment Details
+### Environment Architecture
 
-#### 1. Math-Python Environment
-- **Config**: `envs/math_python/config.yaml`
-- **Prompt**: `envs/math_python/prompt.py`
-- **Context**: Optional, passed as variable or small file
-- **Strategy**: Direct problem solving with code
-- **Example**: Solve equations, implement algorithms, analyze data
-
-#### 2. OOLONG Environment  
-- **Config**: `configs/oolong_config.yaml`
-- **Context**: Single `context.txt` file (150K+ characters)
-- **Strategy**: Chunked processing + sub-agent for semantic analysis
-- **Example**: Count occurrences in D&D transcripts, aggregate statistics
-
-#### 3. HotpotQA Environment
-- **Config**: `configs/hotpotqa_config.yaml`
-- **Context**: Multiple files (`doc_01_Title.txt`, `doc_02_Title.txt`, ...)
-- **Strategy**: Document discovery + multi-hop reasoning
-- **Example**: "Which magazine was started first?", "What is the director's nationality?"
-
-#### 4. SWE Environment
-- **Config**: `configs/swe_config.yaml`
-- **Context**: Repository cloned at `/testbed` (Docker container)
-- **Strategy**: Code exploration + bash commands + file editing
-- **Tools**: `<python>` blocks for code analysis/editing, `<bash>` blocks for shell commands
-- **Docker**: Automatic Docker container management with SWE-smith images
-- **Example**: Fix bugs, implement features, run tests
-
-**SWE-specific features:**
-- Automatic Docker image pulling and container management
-- Repository code available at `/testbed` inside container
-- Bash execution support for shell commands (`pip install`, `pytest`, `git`, etc.)
-- Repository grouping to minimize disk space (only 1 image at a time)
-- 131 repositories from SWE-smith dataset with size metadata
-- Smallest images: 1.18 GB, Average: 1.40 GB, Largest: 7.16 GB
-
-See `swe/README.md` for detailed Docker setup and usage.
+The pipeline is built around a base `Environment` class (`pythonformer/envs/environment.py`) that handles the core lifecycle:
+1. **Task Loading**: Streaming records and mapping them to `Task` models.
+2. **Context Setup**: Ingesting raw data into the sandbox filesystem.
+3. **Execution Protocol**: Orchestrating code execution across Python, Bash, and Sub-Agents.
+4. **Result Processing**: Extracting answers, calculating rewards, and persisting to DB.
 
 ## Pipeline Workflow
 
 ```mermaid
 flowchart TD
     subgraph Input["📥 Input"]
-        A1[HuggingFace Dataset<br/><i>nvidia/Nemotron-Math-v2</i>] --> B1[Load Tasks<br/><i>streaming mode</i>]
+        A1[HuggingFace Dataset] --> B1[Load Tasks<br/><i>streaming mode</i>]
         B1 --> C1[Task Queue]
     end
 
-    subgraph REPLServer["🐳 REPL Server (Docker)"]
-        D1[Flask REST API<br/><i>port 5003</i>]
-        D2[PythonSandbox<br/><i>numpy, pandas, sympy, scipy</i>]
+    subgraph Sandbox["🐳 Sandbox Service"]
+        D1[REPL Sandbox<br/><i>Local Process</i>]
+        D2[Docker Sandbox<br/><i>Containerized</i>]
         D3[Session Manager<br/><i>isolated per task</i>]
-        D1 --> D2
-        D2 --> D3
     end
 
     subgraph Generation["🔄 Trajectory Generation Loop"]
-        C1 --> E[Create REPL Session]
+        C1 --> E[Create Sandbox Session]
         E --> F[User Message<br/><i>problem prompt</i>]
-        F --> G[LLM Generation<br/><i>Hermes-4-405B</i>]
+        F --> G[LLM Generation<br/><i>main_model</i>]
         G --> H{Response Type?}
         
-        H -->|"&lt;python&gt; block"| I[Execute Code<br/><i>via REPL server</i>]
+        H -->|"&lt;python&gt; block"| I[Execute Code]
+        H -->|"&lt;bash&gt; block"| I
         I --> J[Get Output + State]
-        J --> K[Format Tool Response<br/><i>&lt;repl&gt; + &lt;state&gt;</i>]
+        J --> K[Format Response<br/><i>&lt;repl&gt; + &lt;state&gt;</i>]
         K --> L[Append to History]
         L --> G
         
         H -->|"&lt;final_answer&gt;"| M{Code Executed?}
         M -->|No| N[Nudge: Write Code First]
         N --> G
-        M -->|Yes| O[Extract \\boxed Answer]
+        M -->|Yes| O[Extract Answer]
         
         H -->|No valid tags| P{Max Turns?}
         P -->|No| G
         P -->|Yes| Q[Mark Failed]
     end
 
-    subgraph Validation["✅ Validation"]
+    subgraph Validation["✅ Validation & DB"]
         O --> R[Compare with Expected]
-        R --> S{Answer Correct?}
-        S -->|Yes| T[✅ Success + Correct]
-        S -->|No| U[✅ Success + Incorrect]
-        S -->|Unknown| V[✅ Success + Unvalidated]
-        Q --> W[❌ Failed]
-    end
-
-    subgraph Output["📄 Output"]
-        T --> X[ShareGPT JSONL]
-        U --> X
-        V --> X
-        W --> Y[Skip/Log]
-        X --> Z[("📊 Training Data<br/>with system prompt")]
+        R --> S[Save to Postgres<br/><i>Trajectories + Turns</i>]
+        S --> T[Export ShareGPT]
     end
 
     style G fill:#e1f5fe
     style I fill:#fff3e0
     style O fill:#e8f5e9
     style N fill:#ffebee
-    style Z fill:#e8f5e9
+    style T fill:#e8f5e9
 ```
 
 ## Features
@@ -205,54 +162,32 @@ poetry install
 
 ## Quick Start
 
-### 1. Start the REPL Server
+### 1. Start the REPL Server (Optional for Docker)
+
+If using the `local` backend or non-Dockerized execution:
 
 ```bash
-# Option A: Docker with .env file (recommended for sub-agent support)
-cd datagenie/pythonformer/python_server
-docker-compose up --build -d
-
-# Option B: Docker with explicit env injection
-docker run -d --name pythonformer-repl -p 5003:5003 --env-file .env python_server-pythonformer-repl
-
-# Option C: Direct (requires scientific packages installed)
-python -m datagenie.pythonformer.python_server.server --port 5003
+# Start directly (requires scientific packages installed)
+python -m pythonformer.core.services.sandboxes.server.app --port 5003
 ```
-
-**Important for sub-agent support**: The REPL server needs access to your API keys. Use `--env-file .env` to inject `LITELLM_API_KEY`, `LITELLM_ENDPOINT`, and other credentials from your project's `.env` file into the container.
 
 ### 2. Run the Pipeline
 
 ```bash
-# Base environment (math problems)
-python -m datagenie.pythonformer.run \
-    --config datagenie/pythonformer/configs/default_config.yaml \
-    --limit 10
+# Math tasks (Nvidia Nemotron-Math-v2)
+python -m pythonformer.run --env math-python --limit 10
 
-# OOLONG environment (long-context)
-python -m datagenie.pythonformer.run \
-    --config datagenie/pythonformer/configs/oolong_config.yaml \
-    --limit 4 \
-    --debug
+# OOLONG environment (Long-context analysis)
+python -m pythonformer.run --env oolong --limit 4 --debug
 
-# HotpotQA environment (multi-hop reasoning)
-python -m datagenie.pythonformer.run \
-    --config datagenie/pythonformer/configs/hotpotqa_config.yaml \
-    --limit 4 \
-    --debug
+# HotpotQA environment (Multi-hop reasoning)
+python -m pythonformer.run --env hotpotqa --limit 4 --debug
 
-# SWE environment (software engineering with Docker)
-python -m datagenie.pythonformer.run \
-    --config datagenie/pythonformer/configs/swe_config.yaml \
-    --limit 1 \
-    --debug
+# SWE environment (Requires Docker Desktop)
+python -m pythonformer.run --env swe --limit 1 --debug
 ```
 
-**Note**: SWE environment requires Docker Desktop running. The pipeline will automatically:
-1. Pull the SWE-smith Docker image (~1.2-1.5 GB, cached after first pull)
-2. Start a container with the repository at `/testbed`
-3. Run the REPL server inside the container
-4. Clean up the container after task completion
+**Note**: The SWE environment automatically manages Docker containers. It will pull the required image, mount the repository at `/testbed`, and clean up after execution.
 
 ## Configuration
 
@@ -369,20 +304,21 @@ dataset:
 pythonformer/
 ├── core/                        # Core services and logic
 │   ├── services/
-│   │   ├── inference/           # Parallel LLM orchestrators
-│   │   ├── sandboxes/           # REPL server and execution engines
-│   │   └── storage/             # Database persistence and schemas
-│   ├── models/                  # Base data models (Turn, Trajectory, etc.)
-│   └── dashboard/               # FastAPI-based monitoring dashboard
+│   │   ├── sandboxes/           # Sandbox services (Docker, REPL)
+│   │   ├── storage/             # Database persistence (Postgres)
+│   │   └── inference/           # LLM orchestrators
+│   ├── models/                  # Pydantic models (Trajectory, Task)
+│   └── dashboard/               # FastAPI/React monitoring dashboard
 ├── envs/                        # Pluggable environments
-│   ├── base/                    # Core Environment logic
+│   ├── environment.py           # Base Environment strategy
+│   ├── config.py                # Environment configuration models
 │   ├── math_python/             # Math problem-solving
 │   ├── oolong/                  # Long-context retrieval
 │   ├── hotpotqa/                # Multi-hop reasoning
 │   └── swe/                     # Software engineering (Docker-based)
-├── utils/                       # Shared utilities (debug UI, helpers)
+├── utils/                       # Shared utilities
 ├── run.py                       # CLI entry point
-└── pipeline.py                  # Legacy pipeline (deprecated)
+└── tests/                       # Test suite
 ```
 
 ## REPL Server API
@@ -970,15 +906,7 @@ Esma Sultan Mansion is in the Ortaköy neighborhood.
 | Sub-agent Use | Chunk analysis | Entity extraction |
 | Complexity | Pattern matching | Cross-document reasoning |
 
-## Analysis & Comparisons
-
-- **[SWE_FEASIBILITY_ANALYSIS.md](./SWE_FEASIBILITY_ANALYSIS.md)** - Detailed analysis of SWE-Agent implementation approach
-- **[SWE_IMPLEMENTATION_PLAN.md](./SWE_IMPLEMENTATION_PLAN.md)** - Step-by-step implementation plan for SWE environment
-- **[PRIME_INTELLECT_COMPARISON.md](./PRIME_INTELLECT_COMPARISON.md)** - Comparison with Prime Intellect's math-rlm environment and recommended improvements
-
 ## Future Environments (TODO)
-
-> **Note**: See analysis documents for implementation strategies and learnings.
 
 ### 1. Data Analysis Agent
 **Status**: Planned
