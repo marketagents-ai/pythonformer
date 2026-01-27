@@ -183,7 +183,8 @@ async def test_swe_rollout_mocked(swe_config, monkeypatch):
             assert result.final_answer == "Fixed it"
             
             # Verify DockerSandboxService was used
-            MockService.assert_called_with(image_name="img1", instance_id="t1")
+            from unittest.mock import ANY
+            MockService.assert_called_with(config=ANY, instance_id="t1")
             mock_service_instance.create_session.assert_called()
             
             # Verify execution

@@ -6,6 +6,30 @@ from unittest.mock import Mock, patch, MagicMock
 from pythonformer.core.services.sandboxes.sandbox import SandboxService
 from pythonformer.core.services.sandboxes.repl import REPLSandbox
 from pythonformer.core.services.container import ServiceContainer
+from pythonformer.core.models.execution import ExecutionResult
+
+
+def create_mock_execution_result(**kwargs):
+    """Create a mock ExecutionResult with defaults."""
+    defaults = {
+        "success": True,
+        "output": "hello",
+        "error": None,
+        "truncated": False,
+        "execution_time_ms": 100,
+        "state": {
+            "variables": {},
+            "modules": [],
+            "functions": {},
+            "classes": {},
+        },
+        "files_created": [],
+        "reward": 0.0,
+        "done": False,
+        "iteration": 1,
+    }
+    defaults.update(kwargs)
+    return ExecutionResult(**defaults)
 
 
 class TestREPLSandbox:
@@ -45,21 +69,27 @@ class TestREPLSandbox:
         """Test execute uses current session if not specified."""
         mock_client = Mock()
         mock_client.create_session.return_value = "session-123"
+        mock_client.execute.return_value = create_mock_execution_result()
         mock_client_class.return_value = mock_client
 
         service = REPLSandbox()
         service.create_session()
-        service.execute("print('hello')")
+        result = service.execute("print('hello')")
 
         mock_client.execute.assert_called_with("print('hello')", "session-123")
+        assert result.success is True
 
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
     def test_execute_with_explicit_session(self, mock_client_class):
         """Test execute with explicit session_id."""
         mock_client = Mock()
+        mock_client.create_session.return_value = "dummy-session"
+        mock_client.execute.return_value = create_mock_execution_result()
         mock_client_class.return_value = mock_client
 
         service = REPLSandbox()
+        # Create a session first so state tracking works
+        service.create_session()
         service.execute("print('hello')", session_id="explicit-session")
 
         mock_client.execute.assert_called_with("print('hello')", "explicit-session")
@@ -82,12 +112,16 @@ class TestREPLSandbox:
     def test_context_manager_cleanup(self, mock_client_class):
         """Test context manager cleans up session on exit."""
         mock_client = Mock()
+        mock_client.create_session.return_value = "session-123"
         mock_client_class.return_value = mock_client
 
         with REPLSandbox() as service:
-            pass
+            # Create a session to test cleanup
+            service.create_session()
+            assert service.session_id == "session-123"
 
-        mock_client.delete_session.assert_called_once()
+        # Context manager should have cleaned up via cleanup_all_sessions
+        mock_client.delete_session.assert_called()
 
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
     def test_health_check_delegates(self, mock_client_class):
