@@ -63,7 +63,7 @@ def print_colored(text: str, color: str = Colors.RESET, bold: bool = False) -> N
     print(f"{prefix}{color}{text}{Colors.RESET}")
 
 
-def print_separator(char: str = "─", length: int = 80, color: str = Colors.DIM) -> None:
+def print_separator(char: str = "─", length: int = 100, color: str = Colors.DIM) -> None:
     """Print a separator line."""
     print(colorize(char * length, color))
 
@@ -88,7 +88,7 @@ def truncate_text(text: str, max_length: int = 500, show_end: int = 200) -> str:
 # Pythonformer-Specific Pretty Printers
 # ============================================================
 
-def print_header(title: str, char: str = "=", width: int = 60) -> None:
+def print_header(title: str, char: str = "=", width: int = 100) -> None:
     """Print a colored header."""
     line = char * width
     print(f"{Colors.CYAN}{line}{Colors.RESET}")
@@ -107,9 +107,9 @@ def print_code_block(code: str, language: str = "python", max_lines: int = 30) -
     if len(lines) > max_lines:
         lines = lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines)"]
     
-    print(f"{Colors.DIM}┌{'─' * 58}┐{Colors.RESET}")
+    print(f"{Colors.DIM}┌{'─' * 98}┐{Colors.RESET}")
     print(f"{Colors.DIM}│{Colors.RESET} {Colors.BRIGHT_BLUE}{language}{Colors.RESET}")
-    print(f"{Colors.DIM}├{'─' * 58}┤{Colors.RESET}")
+    print(f"{Colors.DIM}├{'─' * 98}┤{Colors.RESET}")
     
     for i, line in enumerate(lines, 1):
         # Simple syntax highlighting
@@ -127,7 +127,7 @@ def print_code_block(code: str, language: str = "python", max_lines: int = 30) -
         line_num = f"{Colors.DIM}{i:3}{Colors.RESET}"
         print(f"{Colors.DIM}│{Colors.RESET} {line_num} {highlighted}")
     
-    print(f"{Colors.DIM}└{'─' * 58}┘{Colors.RESET}")
+    print(f"{Colors.DIM}└{'─' * 98}┘{Colors.RESET}")
 
 
 def print_repl_output(output: str, error: Optional[str] = None, 
@@ -140,7 +140,7 @@ def print_repl_output(output: str, error: Optional[str] = None,
         print(f" {time_color}({execution_time_ms}ms){Colors.RESET}", end="")
     print()
     
-    print(f"{Colors.GREEN}┌{'─' * 58}┐{Colors.RESET}")
+    print(f"{Colors.GREEN}┌{'─' * 98}┐{Colors.RESET}")
     
     if output:
         lines = output.strip().split('\n')
@@ -149,8 +149,8 @@ def print_repl_output(output: str, error: Optional[str] = None,
         
         for line in lines:
             # Truncate long lines
-            if len(line) > 80:
-                line = line[:77] + "..."
+            if len(line) > 120:
+                line = line[:117] + "..."
             print(f"{Colors.GREEN}│{Colors.RESET} {line}")
     else:
         print(f"{Colors.GREEN}│{Colors.RESET} {Colors.DIM}(no output){Colors.RESET}")
@@ -162,7 +162,7 @@ def print_repl_output(output: str, error: Optional[str] = None,
     if truncated:
         print(f"{Colors.GREEN}│{Colors.RESET} {Colors.YELLOW}[Output truncated]{Colors.RESET}")
     
-    print(f"{Colors.GREEN}└{'─' * 58}┘{Colors.RESET}")
+    print(f"{Colors.GREEN}└{'─' * 98}┘{Colors.RESET}")
 
 
 def print_sub_agent_calls(calls: List[Dict[str, Any]]) -> None:
@@ -171,23 +171,23 @@ def print_sub_agent_calls(calls: List[Dict[str, Any]]) -> None:
         return
     
     print(f"\n{Colors.BOLD}{Colors.MAGENTA}🤖 Sub-Agent Calls{Colors.RESET}")
-    print(f"{Colors.MAGENTA}┌{'─' * 58}┐{Colors.RESET}")
+    print(f"{Colors.MAGENTA}┌{'─' * 98}┐{Colors.RESET}")
     
     for i, call in enumerate(calls):
         task = call.get('task', '')
         response = call.get('response', '')
         
         # Truncate if needed for terminal display
-        display_task = task[:147] + "..." if len(task) > 150 else task
-        display_resp = response[:497] + "..." if len(response) > 500 else response
+        display_task = task[:297] + "..." if len(task) > 300 else task
+        display_resp = response[:997] + "..." if len(response) > 1000 else response
         
         print(f"{Colors.MAGENTA}│{Colors.RESET} {Colors.BOLD}Task {i+1}:{Colors.RESET} {display_task}")
         print(f"{Colors.MAGENTA}│{Colors.RESET} {Colors.BOLD}Response:{Colors.RESET} {display_resp}")
         
         if i < len(calls) - 1:
-            print(f"{Colors.MAGENTA}├{'─' * 58}┤{Colors.RESET}")
+            print(f"{Colors.MAGENTA}├{'─' * 98}┤{Colors.RESET}")
             
-    print(f"{Colors.MAGENTA}└{'─' * 58}┘{Colors.RESET}")
+    print(f"{Colors.MAGENTA}└{'─' * 98}┘{Colors.RESET}")
 
 
 def print_state(state_formatted: str) -> None:
@@ -196,7 +196,7 @@ def print_state(state_formatted: str) -> None:
         return
     
     print(f"\n{Colors.BOLD}{Colors.BLUE}📊 State{Colors.RESET}")
-    print(f"{Colors.BLUE}┌{'─' * 58}┐{Colors.RESET}")
+    print(f"{Colors.BLUE}┌{'─' * 98}┐{Colors.RESET}")
     
     # Parse and colorize state components
     parts = state_formatted.split(' | ')
@@ -213,13 +213,13 @@ def print_state(state_formatted: str) -> None:
         elif part.startswith('vars:'):
             vars_str = part.replace('vars:', '').strip()
             # Truncate if too long
-            if len(vars_str) > 100:
-                vars_str = vars_str[:97] + "..."
+            if len(vars_str) > 300:
+                vars_str = vars_str[:297] + "..."
             print(f"{Colors.BLUE}│{Colors.RESET} {Colors.GREEN}vars:{Colors.RESET} {vars_str}")
         else:
             print(f"{Colors.BLUE}│{Colors.RESET} {part}")
     
-    print(f"{Colors.BLUE}└{'─' * 58}┘{Colors.RESET}")
+    print(f"{Colors.BLUE}└{'─' * 98}┘{Colors.RESET}")
 
 
 def print_final_answer(answer: str, boxed_answers: List[str] = None, 
@@ -229,13 +229,13 @@ def print_final_answer(answer: str, boxed_answers: List[str] = None,
     status_color = Colors.GREEN if answer_correct is True else Colors.RED if answer_correct is False else Colors.YELLOW
     
     print(f"\n{Colors.BOLD}{status_color}{status_icon} Final Answer{Colors.RESET}")
-    print(f"{status_color}┌{'─' * 58}┐{Colors.RESET}")
+    print(f"{status_color}┌{'─' * 98}┐{Colors.RESET}")
     
     # Print answer (truncated if needed)
     lines = answer.strip().split('\n')
     for line in lines[:5]:
-        if len(line) > 80:
-            line = line[:77] + "..."
+        if len(line) > 120:
+            line = line[:117] + "..."
         print(f"{status_color}│{Colors.RESET} {line}")
     if len(lines) > 5:
         print(f"{status_color}│{Colors.RESET} {Colors.DIM}... ({len(lines) - 5} more lines){Colors.RESET}")
@@ -244,7 +244,7 @@ def print_final_answer(answer: str, boxed_answers: List[str] = None,
         print(f"{status_color}│{Colors.RESET}")
         print(f"{status_color}│{Colors.RESET} {Colors.BOLD}Boxed:{Colors.RESET} {', '.join(boxed_answers)}")
     
-    print(f"{status_color}└{'─' * 58}┘{Colors.RESET}")
+    print(f"{status_color}└{'─' * 98}┘{Colors.RESET}")
 
 
 def print_task_start(task_id: str, prompt: str, expected: Optional[str] = None) -> None:
@@ -365,9 +365,9 @@ def print_messages(
 ):
     """Pretty print a list of messages with colors."""
     print()
-    print_separator("═", 80, Colors.BRIGHT_WHITE)
+    print_separator("═", 100, Colors.BRIGHT_WHITE)
     print(colorize(f" {title} ({len(messages)} messages)", Colors.BRIGHT_WHITE + Colors.BOLD))
-    print_separator("═", 80, Colors.BRIGHT_WHITE)
+    print_separator("═", 100, Colors.BRIGHT_WHITE)
     print()
     
     role_colors = {
@@ -397,4 +397,4 @@ def print_messages(
         
         print()
         if i < len(messages) - 1:
-            print_separator("─", 60, Colors.DIM)
+            print_separator("─", 80, Colors.DIM)
