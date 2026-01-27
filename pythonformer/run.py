@@ -66,6 +66,12 @@ def main():
         help="Add loss_weight=0 to observations in ShareGPT output"
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Number of parallel tasks (overrides config)"
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Debug mode"
@@ -112,6 +118,7 @@ def main():
     print(f"Server:       {config.repl.server_url}")
     print(f"Limit:        {config.dataset.limit or 'all'}")
     print(f"Max turns:    {config.repl.max_turns}")
+    print(f"Batch size:   {args.batch_size or config.dataset.batch_size}")
     print(f"Mask obs:     {config.dataset.mask_observations}")
     print(f"Output:       {config.dataset.output_dir}")
     print("=" * 60)
@@ -139,7 +146,11 @@ def main():
         if data_inserter:
             await data_inserter.initialize()
         
-        env = env_cls(config=config, data_inserter=data_inserter)
+        env = env_cls(
+            config=config, 
+            data_inserter=data_inserter,
+            max_parallel_rollouts=args.batch_size or config.dataset.batch_size
+        )
         await env.setup()
         await env.run(limit=config.dataset.limit)
     
