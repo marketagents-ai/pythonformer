@@ -29,9 +29,13 @@ import os
 import uuid
 import time
 import threading
+import traceback
+import logging
 from typing import Dict, Optional
 from dataclasses import dataclass
 from flask import Flask, jsonify, request
+
+logger = logging.getLogger(__name__)
 
 # Support both module and standalone imports
 try:
@@ -45,8 +49,23 @@ except (ImportError, ValueError):
 
 app = Flask(__name__)
 
+# Allow large code payloads (e.g. context/document uploads in Oolong, HotpotQA)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16MB
+
+
+@app.errorhandler(500)
+def handle_500(e):
+    """Return JSON on any 500 so clients see the real error (not HTML)."""
+    tb = ""
+    if getattr(e, "__traceback__", None) is not None:
+        tb = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+    else:
+        tb = traceback.format_exc()
+    logger.exception("Unhandled 500: %s", e)
+    return jsonify({"error": str(e), "traceback": tb}), 500
+
+
 # Custom JSON provider to handle non-serializable types from the REPL
-import uuid
 from flask.json.provider import DefaultJSONProvider
 class CustomJSONProvider(DefaultJSONProvider):
     def default(self, obj):
@@ -230,46 +249,54 @@ def create_session():
 @app.route("/session/<session_id>/execute", methods=["POST"])
 def execute_in_session(session_id: str):
     """Execute code in an existing session."""
-    session = get_session(session_id)
-    if not session:
-        return jsonify({"error": f"Session {session_id} not found"}), 404
-    
-    data = request.json or {}
-    code = data.get("code", "")
-    
-    if not code:
-        return jsonify({"error": "No code provided"}), 400
-    
-    result = session.sandbox.execute(code)
-    session.execution_count += 1
-    
-    state_snapshot = session.sandbox.get_state_snapshot()
-    state_formatted = session.sandbox.format_state_for_context()
-    episode_state = session.sandbox.get_episode_state()
-    
-    return jsonify({
-        "success": result.success,
-        "output": result.output,
-        "error": result.error,
-        "truncated": result.truncated,
-        "execution_time_ms": result.execution_time_ms,
-        "answer": result.answer_state,
-        "files_created": result.files_created,
-        "variables": session.sandbox.get_namespace_summary(),
-        "state": state_snapshot,
-        "state_formatted": state_formatted,
-        "execution_count": session.execution_count,
-        "sub_agent_calls": [
-            {"task": c.task, "system_prompt": c.system_prompt, "response": c.response}
-            for c in result.sub_agent_calls
-        ],
-        # RLM-style fields
-        "done": result.done,
-        "final_answer": result.final_answer,
-        "iteration": result.iteration,
-        "reward": result.reward,
-        "episode_state": episode_state,
-    })
+    try:
+        session = get_session(session_id)
+        if not session:
+            return jsonify({"error": f"Session {session_id} not found"}), 404
+
+        data = request.get_json(silent=True) or {}
+        code = data.get("code", "")
+
+        if not code:
+            return jsonify({"error": "No code provided"}), 400
+
+        result = session.sandbox.execute(code)
+        session.execution_count += 1
+
+        state_snapshot = session.sandbox.get_state_snapshot()
+        state_formatted = session.sandbox.format_state_for_context()
+        episode_state = session.sandbox.get_episode_state()
+
+        return jsonify({
+            "success": result.success,
+            "output": result.output,
+            "error": result.error,
+            "truncated": result.truncated,
+            "execution_time_ms": result.execution_time_ms,
+            "answer": result.answer_state,
+            "files_created": result.files_created,
+            "variables": session.sandbox.get_namespace_summary(),
+            "state": state_snapshot,
+            "state_formatted": state_formatted,
+            "execution_count": session.execution_count,
+            "sub_agent_calls": [
+                {"task": c.task, "system_prompt": c.system_prompt, "response": c.response}
+                for c in result.sub_agent_calls
+            ],
+            # RLM-style fields
+            "done": result.done,
+            "final_answer": result.final_answer,
+            "iteration": result.iteration,
+            "reward": result.reward,
+            "episode_state": episode_state,
+        })
+    except Exception as e:
+        tb = traceback.format_exc()
+        logger.exception("Execute failed for session %s: %s", session_id, e)
+        return jsonify({
+            "error": str(e),
+            "traceback": tb,
+        }), 500
 
 
 @app.route("/session/<session_id>/state", methods=["GET"])

@@ -125,6 +125,12 @@ class PythonSandbox:
         else:
             self.workspace_dir = Path(tempfile.mkdtemp(prefix="pythonformer_"))
             self._owns_workspace = True
+
+        # Save cwd to restore after each execute(); avoid getcwd() during execute() when cwd may be deleted
+        try:
+            self._restore_cwd = os.getcwd()
+        except FileNotFoundError:
+            self._restore_cwd = os.path.expanduser("~") or tempfile.gettempdir()
         
         # Track file changes
         self._initial_files: set = set()
@@ -628,15 +634,29 @@ class PythonSandbox:
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()
         
+        answer_val = self._namespace.get('answer', {})
+        answer_state = answer_val.copy() if isinstance(answer_val, dict) else {"content": str(answer_val), "ready": False}
         result = ExecutionResult(
             success=False, output="",
-            answer_state=self._namespace.get('answer', {}).copy(),
+            answer_state=answer_state,
             iteration=self._iteration,
         )
-        
-        original_cwd = os.getcwd()
+        original_cwd = getattr(self, "_restore_cwd", None)
+        if original_cwd is None:
+            try:
+                original_cwd = os.getcwd()
+                self._restore_cwd = original_cwd
+            except FileNotFoundError:
+                original_cwd = os.path.expanduser("~") or tempfile.gettempdir()
+                self._restore_cwd = original_cwd
         if self.enable_filesystem:
-            os.chdir(self.workspace_dir)
+            if not self.workspace_dir.exists():
+                self.workspace_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chdir(self.workspace_dir)
+            except FileNotFoundError:
+                self.workspace_dir.mkdir(parents=True, exist_ok=True)
+                os.chdir(self.workspace_dir)
         
         try:
             ast.parse(code)
@@ -648,8 +668,11 @@ class PythonSandbox:
         except Exception as e:
             result.error = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
         finally:
-            if self.enable_filesystem:
-                os.chdir(original_cwd)
+            if self.enable_filesystem and original_cwd:
+                try:
+                    os.chdir(original_cwd)
+                except (FileNotFoundError, OSError):
+                    pass
         
         stdout_output = stdout_capture.getvalue()
         stderr_output = stderr_capture.getvalue()

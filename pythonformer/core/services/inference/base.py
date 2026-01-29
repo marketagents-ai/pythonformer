@@ -65,3 +65,75 @@ class InferenceService(BaseModel, ABC):
             List of generated responses
         """
         ...
+
+    async def batch_generate_identical(
+        self,
+        *,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        n: int = 1,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[str]:
+        """Generate N responses for the same prompt (homogeneous batch, e.g., turn 0).
+
+        Default implementation uses batch_generate with N copies of the prompt.
+        Subclasses can override for more efficient implementations (e.g., using n parameter).
+
+        Args:
+            prompt: Single prompt to replicate
+            system_prompt: Optional system prompt
+            n: Number of identical responses to generate
+            model: Optional model override
+            temperature: Optional temperature override
+            max_tokens: Optional token limit override
+
+        Returns:
+            List of N generated responses
+        """
+        return await self.batch_generate(
+            prompts=[prompt] * n,
+            system_prompt=system_prompt,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        )
+
+    async def batch_generate_conversations(
+        self,
+        *,
+        conversations: List[tuple[List[Dict[str, str]], Optional[str]]],
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[str]:
+        """Generate responses for multiple conversations with different histories (heterogeneous batch, e.g., turn > 0).
+
+        Default implementation calls generate() for each conversation sequentially.
+        Subclasses should override for parallel execution.
+
+        Args:
+            conversations: List of (messages, system_prompt) tuples, one per conversation
+            model: Optional model override
+            temperature: Optional temperature override
+            max_tokens: Optional token limit override
+
+        Returns:
+            List of generated responses, one per conversation
+        """
+        results = []
+        for messages, system_prompt in conversations:
+            response = await self.generate(
+                messages=messages,
+                system_prompt=system_prompt,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            )
+            results.append(response)
+        return results

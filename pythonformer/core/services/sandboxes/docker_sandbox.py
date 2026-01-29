@@ -340,7 +340,7 @@ class DockerSandboxService(SandboxService):
     # SandboxService Implementation
     # ========================================================================
     
-    def create_session(
+    async def create_session(
         self,
         *,
         context: Optional[str] = None,
@@ -369,10 +369,6 @@ class DockerSandboxService(SandboxService):
         Returns:
             Session ID
         """
-        if self._container_session:
-            logger.warning("Session already exists, stopping previous container")
-            self.delete_session()
-        
         cfg = self.get_effective_session_config(config_override)
         
         # Build volumes - always mount pythonformer
@@ -401,67 +397,62 @@ class DockerSandboxService(SandboxService):
         if environment:
             effective_env.update(environment)
         
-        # Create container session
-        logger.info(f"Starting Docker sandbox for {self.instance_id}")
-        self._container_session = DockerContainerSession(
-            image_name=self.config.docker_image,
-            instance_id=self.instance_id,
-            resources=self.config.resources,
-            startup_timeout=self.config.timeouts.startup_seconds,
-            cleanup=True,
-            volumes=effective_volumes,
-            environment=effective_env,
+        # Start container and REPL client only when we don't have one yet (multi-session: one container, many sessions)
+        if not self._container_session:
+            logger.info(f"Starting Docker sandbox for {self.instance_id}")
+            self._container_session = DockerContainerSession(
+                image_name=self.config.docker_image,
+                instance_id=self.instance_id,
+                resources=self.config.resources,
+                startup_timeout=self.config.timeouts.startup_seconds,
+                cleanup=True,
+                volumes=effective_volumes,
+                environment=effective_env,
+            )
+            try:
+                repl_url = self._container_session.start()
+            except Exception as e:
+                logger.error(f"Failed to start Docker sandbox: {e}")
+                raise
+            self._repl_client = REPLClient(server_url=repl_url)
+        
+        # Fallback for legacy parameters if config_override is not provided
+        if config_override is None:
+            if packages is not None: cfg.packages = packages
+            if max_output_chars is not None: cfg.max_output_chars = max_output_chars
+            if max_iterations is not None: cfg.max_iterations = max_iterations
+            if enable_bash is not None: cfg.enable_bash = enable_bash
+
+        # Prepare sub_agent_config - prioritize passed argument, then config
+        effective_sub_agent = sub_agent_config
+        if effective_sub_agent is None and self.config.sub_agent.enabled:
+            effective_sub_agent = self.config.sub_agent.to_dict()
+
+        session_id = await self._repl_client.create_session(
+            context=context,
+            packages=cfg.packages,
+            max_output_chars=cfg.max_output_chars,
+            max_iterations=cfg.max_iterations,
+            enable_bash=cfg.enable_bash,
+            sub_agent_config=effective_sub_agent,
+            reward_config=reward_config or {
+                "on_success": self.config.rewards.on_success,
+                "on_iteration": self.config.rewards.on_iteration,
+                "on_error": self.config.rewards.on_error,
+                "on_failure": self.config.rewards.on_failure,
+            },
         )
         
-        try:
-            # Start container
-            repl_url = self._container_session.start()
-            
-            # Fallback for legacy parameters if config_override is not provided
-            if config_override is None:
-                if packages is not None: cfg.packages = packages
-                if max_output_chars is not None: cfg.max_output_chars = max_output_chars
-                if max_iterations is not None: cfg.max_iterations = max_iterations
-                if enable_bash is not None: cfg.enable_bash = enable_bash
-
-            # Create REPL client and session
-            self._repl_client = REPLClient(server_url=repl_url)
-            
-            # Prepare sub_agent_config - prioritize passed argument, then config
-            effective_sub_agent = sub_agent_config
-            if effective_sub_agent is None and self.config.sub_agent.enabled:
-                effective_sub_agent = self.config.sub_agent.to_dict()
-
-            self._repl_session_id = self._repl_client.create_session(
-                context=context,
-                packages=cfg.packages,
-                max_output_chars=cfg.max_output_chars,
-                max_iterations=cfg.max_iterations,
-                enable_bash=cfg.enable_bash,
-                sub_agent_config=effective_sub_agent,
-                reward_config=reward_config or {
-                    "on_success": self.config.rewards.on_success,
-                    "on_iteration": self.config.rewards.on_iteration,
-                    "on_error": self.config.rewards.on_error,
-                    "on_failure": self.config.rewards.on_failure,
-                },
-            )
-            
-            # Create session state
-            self._create_session_state(
-                self._repl_session_id,
-                cfg,
-                context_size=len(context) if context else 0,
-            )
-            
-            return self._repl_session_id
-            
-        except Exception as e:
-            logger.error(f"Failed to start Docker sandbox: {e}")
-            self.delete_session()
-            raise
+        self._repl_session_id = session_id
+        self._create_session_state(
+            session_id,
+            cfg,
+            context_size=len(context) if context else 0,
+        )
+        
+        return session_id
     
-    def execute(
+    async def execute(
         self, code: str, session_id: Optional[str] = None
     ) -> ExecutionResult:
         """Execute Python code in the sandbox."""
@@ -474,7 +465,7 @@ class DockerSandboxService(SandboxService):
         if state:
             state.mark_executing()
         
-        result = self._repl_client.execute(code, sid)
+        result = await self._repl_client.execute(code, sid)
         
         # Update state
         if state:
@@ -498,7 +489,7 @@ class DockerSandboxService(SandboxService):
         
         return result
     
-    def execute_bash(
+    async def execute_bash(
         self,
         code: str,
         timeout: Optional[int] = None,
@@ -511,23 +502,23 @@ class DockerSandboxService(SandboxService):
         sid = session_id or self._repl_session_id
         effective_timeout = timeout or self.config.timeouts.bash_seconds
         
-        return self._repl_client.execute_bash(code, effective_timeout, sid)
+        return await self._repl_client.execute_bash(code, effective_timeout, sid)
     
-    def get_state(self, session_id: Optional[str] = None) -> Dict[str, Any]:
+    async def get_state(self, session_id: Optional[str] = None) -> Dict[str, Any]:
         """Get current session state."""
         if not self._repl_client:
             return {}
         
         sid = session_id or self._repl_session_id
-        return self._repl_client.get_state(sid)
+        return await self._repl_client.get_state(sid)
     
-    def reset_session(self, session_id: Optional[str] = None) -> None:
+    async def reset_session(self, session_id: Optional[str] = None) -> None:
         """Reset session state."""
         if not self._repl_client:
             return
         
         sid = session_id or self._repl_session_id
-        self._repl_client.reset_session(sid)
+        await self._repl_client.reset_session(sid)
         
         state = self.get_session_state(sid)
         if state:
@@ -535,35 +526,38 @@ class DockerSandboxService(SandboxService):
             state.episode = type(state.episode)(max_iterations=state.episode.max_iterations)
             state.metrics = type(state.metrics)()
     
-    def delete_session(self, session_id: Optional[str] = None) -> None:
-        """Stop container and cleanup."""
-        # Cleanup REPL session
+    async def delete_session(self, session_id: Optional[str] = None) -> None:
+        """Delete one REPL session. If this was the last session, stop the container."""
+        sid = session_id or self._repl_session_id
+        if not sid:
+            return
+        
         if self._repl_client:
             try:
-                self._repl_client.delete_session(session_id or self._repl_session_id)
+                await self._repl_client.delete_session(sid)
             except Exception:
                 pass
+        
+        self._cleanup_session_state(sid)
+        if sid == self._repl_session_id:
+            self._repl_session_id = next(iter(self._active_sessions), None) if self._active_sessions else None
+        
+        # When no sessions left, stop container and clear client
+        if not self._active_sessions:
+            if self._container_session:
+                try:
+                    self._container_session.stop()
+                except Exception as e:
+                    logger.error(f"Error stopping container: {e}")
+                self._container_session = None
             self._repl_client = None
-        
-        # Stop container
-        if self._container_session:
-            try:
-                self._container_session.stop()
-            except Exception as e:
-                logger.error(f"Error stopping container: {e}")
-            self._container_session = None
-        
-        # Cleanup state
-        sid = session_id or self._repl_session_id
-        if sid:
-            self._cleanup_session_state(sid)
-        self._repl_session_id = None
+            self._repl_session_id = None
     
-    def health_check(self) -> bool:
+    async def health_check(self) -> bool:
         """Check if container and REPL are responsive."""
         if not self._repl_client:
             return False
-        return self._repl_client.health_check()
+        return await self._repl_client.health_check()
 
 
 DockerSandboxService.model_rebuild()

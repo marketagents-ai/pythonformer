@@ -92,7 +92,7 @@ class REPLSandbox(SandboxService):
     # SandboxService Implementation
     # ========================================================================
 
-    def create_session(
+    async def create_session(
         self,
         *,
         context: Optional[str] = None,
@@ -145,7 +145,7 @@ class REPLSandbox(SandboxService):
             }
         
         # Create session via client
-        session_id = self.client.create_session(
+        session_id = await self.client.create_session(
             context=context,
             packages=effective_packages,
             max_output_chars=effective_max_output,
@@ -171,7 +171,7 @@ class REPLSandbox(SandboxService):
         logger.debug(f"Created REPL session: {session_id}")
         return session_id
 
-    def execute(
+    async def execute(
         self, code: str, session_id: Optional[str] = None
     ) -> ExecutionResult:
         """Execute Python code in the sandbox.
@@ -193,7 +193,7 @@ class REPLSandbox(SandboxService):
             state.mark_executing()
         
         # Execute via client
-        result = self.client.execute(code, sid)
+        result = await self.client.execute(code, sid)
         
         # Update session state
         if state:
@@ -217,7 +217,7 @@ class REPLSandbox(SandboxService):
         
         return result
 
-    def execute_bash(
+    async def execute_bash(
         self,
         code: str,
         timeout: Optional[int] = None,
@@ -238,9 +238,9 @@ class REPLSandbox(SandboxService):
             raise SandboxNotReadyError("No active session. Call create_session() first.")
         
         effective_timeout = timeout or self.config.timeouts.bash_seconds
-        return self.client.execute_bash(code, effective_timeout, sid)
+        return await self.client.execute_bash(code, effective_timeout, sid)
 
-    def get_state(self, session_id: Optional[str] = None) -> Dict[str, Any]:
+    async def get_state(self, session_id: Optional[str] = None) -> Dict[str, Any]:
         """Get current session state.
 
         Args:
@@ -252,9 +252,9 @@ class REPLSandbox(SandboxService):
         sid = session_id or self._current_session_id
         if not sid:
             return {}
-        return self.client.get_state(sid)
+        return await self.client.get_state(sid)
 
-    def reset_session(self, session_id: Optional[str] = None) -> None:
+    async def reset_session(self, session_id: Optional[str] = None) -> None:
         """Reset session to initial state.
 
         Args:
@@ -264,7 +264,7 @@ class REPLSandbox(SandboxService):
         if not sid:
             return
         
-        self.client.reset_session(sid)
+        await self.client.reset_session(sid)
         
         # Reset local state tracking
         state = self.get_session_state(sid)
@@ -273,7 +273,7 @@ class REPLSandbox(SandboxService):
             state.episode = type(state.episode)(max_iterations=state.episode.max_iterations)
             state.metrics = type(state.metrics)()
 
-    def delete_session(self, session_id: Optional[str] = None) -> None:
+    async def delete_session(self, session_id: Optional[str] = None) -> None:
         """Delete session and cleanup resources.
 
         Args:
@@ -283,23 +283,23 @@ class REPLSandbox(SandboxService):
         if not sid:
             return
         
-        self.client.delete_session(sid)
+        await self.client.delete_session(sid)
         self._cleanup_session_state(sid)
         logger.debug(f"Deleted REPL session: {sid}")
 
-    def health_check(self) -> bool:
+    async def health_check(self) -> bool:
         """Check if the REPL server is healthy.
 
         Returns:
             True if healthy, False otherwise
         """
-        return self.client.health_check()
+        return await self.client.health_check()
 
     # ========================================================================
     # Additional Methods
     # ========================================================================
 
-    def execute_stateless(
+    async def execute_stateless(
         self, code: str, context: Optional[str] = None
     ) -> ExecutionResult:
         """Execute code without session management.
@@ -314,7 +314,7 @@ class REPLSandbox(SandboxService):
         Returns:
             ExecutionResult
         """
-        return self.client.execute_stateless(code, context)
+        return await self.client.execute_stateless(code, context)
 
     # ========================================================================
     # Context Managers (override for sync support)
@@ -325,8 +325,7 @@ class REPLSandbox(SandboxService):
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        """Context manager exit - cleanup session."""
-        self.cleanup_all_sessions()
+        """Context manager exit. Use async session() for session cleanup."""
         return False
 
     @asynccontextmanager
@@ -360,7 +359,7 @@ class REPLSandbox(SandboxService):
         Yields:
             SessionState for the active session
         """
-        session_id = self.create_session(
+        session_id = await self.create_session(
             context=context,
             config_override=config_override,
             packages=packages,
@@ -376,7 +375,7 @@ class REPLSandbox(SandboxService):
                 state.mark_ready()
             yield state or SessionState()
         finally:
-            self.delete_session(session_id)
+            await self.delete_session(session_id)
 
 
 # Legacy alias for backward compatibility
