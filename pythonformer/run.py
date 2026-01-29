@@ -9,6 +9,8 @@ load_dotenv()
 
 from pythonformer.envs import get_environment
 from pythonformer.envs.config import EnvConfig, LLMClientType
+from pythonformer.core.services import ServiceContainer
+from pythonformer.core.services.sandboxes import REPLSandbox
 
 
 def main():
@@ -72,6 +74,12 @@ def main():
         help="Number of parallel tasks (overrides config)"
     )
     parser.add_argument(
+        "--num-rollouts",
+        type=int,
+        default=None,
+        help="Rollouts per task (best-of-N, GRPO; overrides config.dataset.num_rollouts)"
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Debug mode"
@@ -105,6 +113,8 @@ def main():
         config.dataset.output_dir = args.output_dir
     if args.mask_observations:
         config.dataset.mask_observations = True
+    if args.num_rollouts is not None:
+        config.dataset.num_rollouts = args.num_rollouts
     if args.debug:
         config.debug = True
     
@@ -118,7 +128,8 @@ def main():
     print(f"Server:       {config.repl.server_url}")
     print(f"Limit:        {config.dataset.limit or 'all'}")
     print(f"Max turns:    {config.repl.max_turns}")
-    print(f"Batch size:   {args.batch_size or config.dataset.batch_size}")
+    print(f"Batch size:   {args.batch_size or config.dataset.batch_size} (max concurrent tasks)")
+    print(f"Num rollouts: {getattr(config.dataset, 'num_rollouts', 1)} (per task)")
     print(f"Mask obs:     {config.dataset.mask_observations}")
     print(f"Output:       {config.dataset.output_dir}")
     print("=" * 60)
@@ -143,17 +154,43 @@ def main():
         print(f"Database insertion: DISABLED ({e})")
 
     async def run_pipeline():
+        nonlocal data_inserter
         if data_inserter:
-            await data_inserter.initialize()
-        
+            try:
+                await data_inserter.initialize()
+            except OSError as e:
+                print(f"Database unavailable ({e}). Running without persistence.")
+                data_inserter = None
+            except Exception as e:
+                if "Connect" in str(e) or "Connection refused" in str(e) or "5432" in str(e) or "5433" in str(e):
+                    print(f"Database unavailable ({e}). Running without persistence.")
+                    data_inserter = None
+                else:
+                    raise
+
+        # Async sandbox required: one REPL sandbox shared across tasks (sessions created per task/rollout).
+        sandbox = REPLSandbox(server_url=config.repl.server_url)
+        services = ServiceContainer(sandbox=sandbox)
+
+        # max_parallel_rollouts = max concurrent tasks (semaphore). num_rollouts = rollouts per task (G sessions per task; no separate worker pool).
         env = env_cls(
-            config=config, 
+            config=config,
             data_inserter=data_inserter,
-            max_parallel_rollouts=args.batch_size or config.dataset.batch_size
+            services=services,
+            max_parallel_rollouts=args.batch_size or config.dataset.batch_size,
+            num_rollouts=getattr(config.dataset, "num_rollouts", 1),
         )
         await env.setup()
-        await env.run(limit=config.dataset.limit)
-    
+        try:
+            await env.run(limit=config.dataset.limit)
+        finally:
+            # Close REPL aiohttp client to avoid "Unclosed client session" warnings
+            sandbox = getattr(getattr(env, "services", None), "sandbox", None)
+            if sandbox and hasattr(sandbox, "client"):
+                client = sandbox.client
+                if hasattr(client, "close"):
+                    await client.close()
+
     asyncio.run(run_pipeline())
 
 

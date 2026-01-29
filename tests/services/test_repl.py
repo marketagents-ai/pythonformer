@@ -1,7 +1,7 @@
 """Tests for sandbox service implementations."""
 
 import pytest
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock, AsyncMock
 
 from pythonformer.core.services.sandboxes.sandbox import SandboxService
 from pythonformer.core.services.sandboxes.repl import REPLSandbox
@@ -50,88 +50,93 @@ class TestREPLSandbox:
         service = REPLSandbox()
         assert service.session_id is None
 
+    @pytest.mark.asyncio
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
-    def test_create_session_delegates_to_client(self, mock_client_class):
+    async def test_create_session_delegates_to_client(self, mock_client_class):
         """Test create_session calls REPLClient.create_session."""
-        mock_client = Mock()
-        mock_client.create_session.return_value = "session-123"
+        mock_client = MagicMock()
+        mock_client.create_session = AsyncMock(return_value="session-123")
         mock_client_class.return_value = mock_client
 
         service = REPLSandbox()
-        session_id = service.create_session(context="test context")
+        session_id = await service.create_session(context="test context")
 
         mock_client.create_session.assert_called_once()
         assert session_id == "session-123"
         assert service.session_id == "session-123"
 
+    @pytest.mark.asyncio
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
-    def test_execute_uses_current_session(self, mock_client_class):
+    async def test_execute_uses_current_session(self, mock_client_class):
         """Test execute uses current session if not specified."""
-        mock_client = Mock()
-        mock_client.create_session.return_value = "session-123"
-        mock_client.execute.return_value = create_mock_execution_result()
+        mock_client = MagicMock()
+        mock_client.create_session = AsyncMock(return_value="session-123")
+        mock_client.execute = AsyncMock(return_value=create_mock_execution_result())
         mock_client_class.return_value = mock_client
 
         service = REPLSandbox()
-        service.create_session()
-        result = service.execute("print('hello')")
+        await service.create_session()
+        result = await service.execute("print('hello')")
 
         mock_client.execute.assert_called_with("print('hello')", "session-123")
         assert result.success is True
 
+    @pytest.mark.asyncio
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
-    def test_execute_with_explicit_session(self, mock_client_class):
+    async def test_execute_with_explicit_session(self, mock_client_class):
         """Test execute with explicit session_id."""
-        mock_client = Mock()
-        mock_client.create_session.return_value = "dummy-session"
-        mock_client.execute.return_value = create_mock_execution_result()
+        mock_client = MagicMock()
+        mock_client.create_session = AsyncMock(return_value="dummy-session")
+        mock_client.execute = AsyncMock(return_value=create_mock_execution_result())
         mock_client_class.return_value = mock_client
 
         service = REPLSandbox()
-        # Create a session first so state tracking works
-        service.create_session()
-        service.execute("print('hello')", session_id="explicit-session")
+        await service.create_session()
+        await service.execute("print('hello')", session_id="explicit-session")
 
         mock_client.execute.assert_called_with("print('hello')", "explicit-session")
 
+    @pytest.mark.asyncio
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
-    def test_delete_session_clears_current(self, mock_client_class):
+    async def test_delete_session_clears_current(self, mock_client_class):
         """Test delete_session clears current session ID."""
-        mock_client = Mock()
-        mock_client.create_session.return_value = "session-123"
+        mock_client = MagicMock()
+        mock_client.create_session = AsyncMock(return_value="session-123")
+        mock_client.delete_session = AsyncMock()
         mock_client_class.return_value = mock_client
 
         service = REPLSandbox()
-        service.create_session()
+        await service.create_session()
         assert service.session_id == "session-123"
 
-        service.delete_session()
+        await service.delete_session()
         assert service.session_id is None
 
+    @pytest.mark.asyncio
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
-    def test_context_manager_cleanup(self, mock_client_class):
-        """Test context manager cleans up session on exit."""
-        mock_client = Mock()
-        mock_client.create_session.return_value = "session-123"
+    async def test_async_session_context_cleanup(self, mock_client_class):
+        """Test async session() context manager cleans up on exit."""
+        mock_client = MagicMock()
+        mock_client.create_session = AsyncMock(return_value="session-123")
+        mock_client.delete_session = AsyncMock()
         mock_client_class.return_value = mock_client
 
-        with REPLSandbox() as service:
-            # Create a session to test cleanup
-            service.create_session()
-            assert service.session_id == "session-123"
+        async with REPLSandbox().session() as state:
+            assert state is not None
 
-        # Context manager should have cleaned up via cleanup_all_sessions
-        mock_client.delete_session.assert_called()
+        mock_client.create_session.assert_called_once()
+        mock_client.delete_session.assert_called_once()
 
+    @pytest.mark.asyncio
     @patch("pythonformer.core.services.sandboxes.repl.REPLClient")
-    def test_health_check_delegates(self, mock_client_class):
+    async def test_health_check_delegates(self, mock_client_class):
         """Test health_check delegates to client."""
-        mock_client = Mock()
-        mock_client.health_check.return_value = True
+        mock_client = MagicMock()
+        mock_client.health_check = AsyncMock(return_value=True)
         mock_client_class.return_value = mock_client
 
         service = REPLSandbox()
-        result = service.health_check()
+        result = await service.health_check()
 
         assert result is True
         mock_client.health_check.assert_called_once()

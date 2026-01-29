@@ -94,8 +94,10 @@ class TestDockerSandboxService:
         )
         return service
 
-    def test_create_session_starts_container(self, service):
+    @pytest.mark.asyncio
+    async def test_create_session_starts_container(self, service):
         """Test that create_session() orchestrates container and REPL startup."""
+        from unittest.mock import AsyncMock
         with patch("pythonformer.core.services.sandboxes.docker_sandbox.DockerContainerSession") as mock_container_class, \
              patch("pythonformer.core.services.sandboxes.docker_sandbox.REPLClient") as mock_repl_client_class:
             
@@ -104,17 +106,19 @@ class TestDockerSandboxService:
             mock_container_class.return_value = mock_container
             
             mock_repl_client = MagicMock()
-            mock_repl_client.create_session.return_value = "test-session-id"
+            mock_repl_client.create_session = AsyncMock(return_value="test-session-id")
             mock_repl_client_class.return_value = mock_repl_client
             
-            session_id = service.create_session()
+            session_id = await service.create_session()
             
             mock_container.start.assert_called_once()
             mock_repl_client_class.assert_called_with(server_url="http://localhost:1234")
             assert session_id == "test-session-id"
 
-    def test_delete_session_stops_container(self, service):
+    @pytest.mark.asyncio
+    async def test_delete_session_stops_container(self, service):
         """Test that delete_session() stops the container."""
+        from unittest.mock import AsyncMock
         with patch("pythonformer.core.services.sandboxes.docker_sandbox.DockerContainerSession") as mock_container_class, \
              patch("pythonformer.core.services.sandboxes.docker_sandbox.REPLClient") as mock_repl_client_class:
             
@@ -122,11 +126,12 @@ class TestDockerSandboxService:
             mock_container_class.return_value = mock_container
             
             mock_repl_client = MagicMock()
-            mock_repl_client.create_session.return_value = "test-session-id"
+            mock_repl_client.create_session = AsyncMock(return_value="test-session-id")
+            mock_repl_client.delete_session = AsyncMock()
             mock_repl_client_class.return_value = mock_repl_client
             
-            service.create_session()
-            service.delete_session()
+            await service.create_session()
+            await service.delete_session()
             
             mock_container.stop.assert_called_once()
             assert service.session_id is None

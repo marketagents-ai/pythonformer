@@ -7,7 +7,7 @@ Tests the refactored sandbox abstractions including:
 """
 
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, AsyncMock
 
 from pythonformer.core.models.sandbox import (
     SandboxBackend,
@@ -24,6 +24,7 @@ from pythonformer.core.models.sandbox import (
     EpisodeState,
     SessionState,
 )
+from pythonformer.core.models.execution import ExecutionResult
 from pythonformer.core.services.sandboxes.sandbox import (
     SandboxError,
     SandboxNotReadyError,
@@ -373,10 +374,12 @@ class TestREPLSandboxWithMock:
     
     @pytest.fixture
     def mock_client(self):
-        """Create a mock REPL client."""
+        """Create a mock REPL client (async methods)."""
         client = MagicMock()
-        client.health_check.return_value = True
-        client.create_session.return_value = "test-session-123"
+        client.health_check = AsyncMock(return_value=True)
+        client.create_session = AsyncMock(return_value="test-session-123")
+        client.execute = AsyncMock(return_value=ExecutionResult(success=True, output="ok"))
+        client.delete_session = AsyncMock()
         return client
     
     @pytest.fixture
@@ -388,37 +391,40 @@ class TestREPLSandboxWithMock:
         sandbox._client = mock_client
         return sandbox
     
-    def test_health_check(self, sandbox, mock_client):
+    @pytest.mark.asyncio
+    async def test_health_check(self, sandbox, mock_client):
         """Test health check."""
-        result = sandbox.health_check()
+        result = await sandbox.health_check()
         assert result is True
         mock_client.health_check.assert_called_once()
     
-    def test_create_session(self, sandbox, mock_client):
+    @pytest.mark.asyncio
+    async def test_create_session(self, sandbox, mock_client):
         """Test session creation."""
-        session_id = sandbox.create_session(context="test data")
+        session_id = await sandbox.create_session(context="test data")
         
         assert session_id == "test-session-123"
         assert sandbox.session_id == "test-session-123"
         mock_client.create_session.assert_called_once()
     
-    def test_create_session_creates_state(self, sandbox, mock_client):
+    @pytest.mark.asyncio
+    async def test_create_session_creates_state(self, sandbox, mock_client):
         """Test that create_session creates session state."""
-        sandbox.create_session()
+        await sandbox.create_session()
         
         state = sandbox.current_session
         assert state is not None
         assert state.status == SessionStatus.PENDING
     
-    def test_execute_without_session_raises(self, sandbox):
+    @pytest.mark.asyncio
+    async def test_execute_without_session_raises(self, sandbox):
         """Test execute without session raises error."""
         with pytest.raises(SandboxNotReadyError):
-            sandbox.execute("print('hello')")
+            await sandbox.execute("print('hello')")
     
-    def test_execute_updates_state(self, sandbox, mock_client):
+    @pytest.mark.asyncio
+    async def test_execute_updates_state(self, sandbox, mock_client):
         """Test that execute updates session state."""
-        from pythonformer.core.models.execution import ExecutionResult
-        
         mock_client.execute.return_value = ExecutionResult(
             success=True,
             output="hello",
@@ -435,8 +441,8 @@ class TestREPLSandboxWithMock:
             iteration=1,
         )
         
-        sandbox.create_session()
-        result = sandbox.execute("print('hello')")
+        await sandbox.create_session()
+        result = await sandbox.execute("print('hello')")
         
         assert result.output == "hello"
         
@@ -444,12 +450,13 @@ class TestREPLSandboxWithMock:
         assert state.metrics.total_executions == 1
         assert state.episode.iteration == 1
     
-    def test_delete_session_cleans_up_state(self, sandbox, mock_client):
+    @pytest.mark.asyncio
+    async def test_delete_session_cleans_up_state(self, sandbox, mock_client):
         """Test that delete_session cleans up state."""
-        sandbox.create_session()
+        await sandbox.create_session()
         assert sandbox.current_session is not None
         
-        sandbox.delete_session()
+        await sandbox.delete_session()
         
         assert sandbox.session_id is None
         assert sandbox.current_session is None
