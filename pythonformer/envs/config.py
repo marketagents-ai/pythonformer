@@ -73,6 +73,8 @@ class DatasetSettings(BaseModel):
     filter_repos: Optional[list[str]] = None
     skip_docker: bool = False
     batch_size: int = 4
+    num_rollouts: int = 1
+    """Number of parallel rollouts per task (for GRPO / best-of-N). Default 1 = single trajectory."""
     limit: Optional[int] = None
     include_instructions: bool = True
     output_dir: str = "outputs/pythonformer"

@@ -52,6 +52,7 @@ DEFAULT_MATH_CONFIG = EnvConfig(
             "context": None,
         },
         batch_size=4,
+        num_rollouts=1,
         limit=100,
         include_instructions=True,
         output_dir="outputs/pythonformer",
@@ -66,7 +67,12 @@ DEFAULT_MATH_CONFIG = EnvConfig(
 
 @register_environment(name="math-python", env_type=EnvironmentType.MATH_PYTHON)
 class MathPythonEnv(Environment):
-    """Standalone math reasoning environment powered by Python execution."""
+    """Standalone math reasoning environment powered by Python execution.
+
+    Supports parallel rollouts per task: set config.dataset.num_rollouts > 1 (or
+    --num-rollouts) for best-of-N / GRPO. Uses base repl_sessions to create G
+    sandbox sessions per task; no env-specific overrides needed.
+    """
 
     name: str = "math-python"
     default_config: ClassVar[EnvConfig] = DEFAULT_MATH_CONFIG

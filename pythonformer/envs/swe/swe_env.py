@@ -178,7 +178,8 @@ DEFAULT_SWE_CONFIG = EnvConfig(
             "context": None,
         },
         filter_repos=["swesmith/pytest-dev__iniconfig.16793ead"],
-        batch_size=4,  
+        batch_size=4,
+        num_rollouts=1,
         limit=10,
         include_instructions=True,
         output_dir="outputs/pythonformer",
@@ -199,12 +200,15 @@ DEFAULT_SWE_CONFIG = EnvConfig(
 @register_environment(name="swe", env_type=EnvironmentType.SWE)
 class SWEEnv(Environment):
     """SWE environment for code editing and bug fixing tasks.
-    
-    This environment:
+
     - Loads tasks from SWE-bench format datasets
     - Optionally uses Docker containers with repository code at /testbed
     - Supports both Python and bash execution
     - Evaluates based on test results
+
+    Supports parallel rollouts per task (config.dataset.num_rollouts > 1):
+    overrides repl_sessions so that Docker tasks use one container with G
+    REPL sessions; non-Docker tasks use base repl_sessions with G sessions.
     """
 
     name: str = "swe"
@@ -364,14 +368,14 @@ class SWEEnv(Environment):
             )
             
             # Create session
-            session_id = sandbox.create_session(
+            session_id = await sandbox.create_session(
                 context=context,
                 sub_agent_config=sub_agent_config,
             )
             try:
                 yield SandboxSession(sandbox, session_id)
             finally:
-                sandbox.delete_session(session_id)
+                await sandbox.delete_session(session_id)
         else:
             # Standard local REPL
             async with super().repl_session(
@@ -380,6 +384,59 @@ class SWEEnv(Environment):
                 sub_agent_config=sub_agent_config
             ) as repl:
                 yield repl
+
+    @asynccontextmanager
+    async def repl_sessions(
+        self,
+        *,
+        context: Optional[str] = None,
+        enable_bash: bool = False,
+        sub_agent_config: Optional[Dict[str, Any]] = None,
+        num_sessions: int = 1,
+    ):
+        """Create multiple sessions; for Docker tasks uses one container with num_sessions REPL sessions."""
+        task = self._current_task
+        if (
+            task
+            and not self.config.dataset.skip_docker
+            and task.metadata.get("image_name")
+            and num_sessions >= 1
+        ):
+            from pythonformer.core.services.sandboxes import DockerSandboxService
+            from pythonformer.core.models.sandbox import SandboxConfig
+            from ..environment import SandboxSession
+
+            image_name = task.metadata["image_name"]
+            instance_id = task.id
+            config = SandboxConfig.for_swe(docker_image=image_name)
+            config.session.max_output_chars = self.config.repl.max_output_chars
+            config.session.max_iterations = self.config.repl.max_turns
+            config.session.enable_bash = enable_bash
+
+            sandbox = DockerSandboxService(config=config, instance_id=instance_id)
+            session_ids: List[str] = []
+            try:
+                for _ in range(num_sessions):
+                    sid = await sandbox.create_session(
+                        context=context,
+                        sub_agent_config=sub_agent_config,
+                    )
+                    session_ids.append(sid)
+                yield [SandboxSession(sandbox, sid) for sid in session_ids]
+            finally:
+                for sid in session_ids:
+                    try:
+                        await sandbox.delete_session(sid)
+                    except Exception:
+                        pass
+        else:
+            async with super().repl_sessions(
+                context=context,
+                enable_bash=enable_bash,
+                sub_agent_config=sub_agent_config,
+                num_sessions=num_sessions,
+            ) as repls:
+                yield repls
 
     # ------------------------------------------------------------------
     # Behaviour hooks

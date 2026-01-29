@@ -29,7 +29,8 @@ INSTRUCTIONS = (
 )
 
 CONTEXT_FILENAME = "context.txt"
-CONTEXT_CHUNK_SIZE = 10_000
+# Smaller chunks to avoid REPL server 500 (request/execution size or timeout)
+CONTEXT_CHUNK_SIZE = 4_000
 
 
 DEFAULT_OOLONG_CONFIG = EnvConfig(
@@ -65,6 +66,7 @@ DEFAULT_OOLONG_CONFIG = EnvConfig(
             "context": "context_window_text",
         },
         batch_size=4,
+        num_rollouts=1,
         limit=None,
         include_instructions=True,
         output_dir="outputs/pythonformer_oolong",
@@ -79,7 +81,11 @@ DEFAULT_OOLONG_CONFIG = EnvConfig(
 
 @register_environment(name="oolong", env_type=EnvironmentType.OOLONG)
 class OolongEnv(Environment):
-    """Long-context environment for OOLONG benchmark datasets."""
+    """Long-context reasoning environment for OOLONG benchmark datasets.
+
+    Supports parallel rollouts per task (config.dataset.num_rollouts > 1):
+    overrides repl_sessions to upload context to each of G sessions before yielding.
+    """
 
     name: str = "oolong"
     default_config: ClassVar[EnvConfig] = DEFAULT_OOLONG_CONFIG
@@ -217,14 +223,14 @@ class OolongEnv(Environment):
             )
         return snippets
 
-    def _upload_context_to_workspace(self, repl, context: Optional[str]) -> None:
+    async def _upload_context_to_workspace(self, repl, context: Optional[str]) -> None:
         if not context:
             return
 
         for snippet in self._generate_context_write_snippets(context):
             if self.config.debug:
                 print(f"[DEBUG] Executing snippet:\n{snippet}")
-            result = repl.execute(snippet)
+            result = await repl.execute(snippet)
             if result.error:
                 raise EnvironmentError(f"Failed to upload context chunk: {result.error}")
 
@@ -242,8 +248,28 @@ class OolongEnv(Environment):
             enable_bash=enable_bash,
             sub_agent_config=sub_agent_config,
         ) as repl:
-            self._upload_context_to_workspace(repl, context_text)
+            await self._upload_context_to_workspace(repl, context_text)
             yield repl
+
+    @asynccontextmanager
+    async def repl_sessions(  # type: ignore[override]
+        self,
+        *,
+        context: Optional[str] = None,
+        enable_bash: bool = False,
+        sub_agent_config: Optional[Dict[str, Any]] = None,
+        num_sessions: int = 1,
+    ):
+        context_text = context
+        async with super().repl_sessions(
+            context=None,
+            enable_bash=enable_bash,
+            sub_agent_config=sub_agent_config,
+            num_sessions=num_sessions,
+        ) as repls:
+            for repl in repls:
+                await self._upload_context_to_workspace(repl, context_text)
+            yield repls
 
 
 __all__ = ["OolongEnv", "DEFAULT_OOLONG_CONFIG"]

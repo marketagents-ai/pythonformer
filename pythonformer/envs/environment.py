@@ -70,10 +70,9 @@ except ImportError:  # pragma: no cover - optional dependency
 from pythonformer.core import RewardFunction, TrajectoryMetrics, get_reward_function
 
 try:
-    from ..core.services.sandboxes import REPLClient
     from ..core.models.execution import ExecutionResult
 except ImportError:
-    REPLClient = ExecutionResult = None  # type: ignore # before client lands
+    ExecutionResult = None  # type: ignore
 
 EntityRegistry()
 logger = logging.getLogger(__name__)
@@ -86,11 +85,11 @@ class SandboxSession:
         self.service = service
         self.session_id = session_id
 
-    def execute(self, code: str) -> "ExecutionResult":
-        return self.service.execute(code, session_id=self.session_id)
+    async def execute(self, code: str) -> "ExecutionResult":
+        return await self.service.execute(code, session_id=self.session_id)
 
-    def execute_bash(self, code: str, timeout: Optional[int] = None) -> "ExecutionResult":
-        return self.service.execute_bash(code, timeout=timeout, session_id=self.session_id)
+    async def execute_bash(self, code: str, timeout: Optional[int] = None) -> "ExecutionResult":
+        return await self.service.execute_bash(code, timeout=timeout, session_id=self.session_id)
 
     @property
     def state(self) -> Any:
@@ -221,6 +220,8 @@ class Environment(BaseModel, ABC):
     config: EnvConfig
     data_inserter: Optional[Any] = Field(default=None, exclude=True)
     max_parallel_rollouts: int = Field(default=4, ge=1)
+    num_rollouts: int = Field(default=1, ge=1)
+    """Number of parallel rollouts per task (best-of-N, GRPO). 1 = single trajectory."""
     reward_function_name: Optional[str] = None
     enable_rewards: bool = True
 
@@ -314,8 +315,10 @@ class Environment(BaseModel, ABC):
         raise NotImplementedError("load_tasks must be implemented by Environment subclasses")
 
     async def run_task(self, task: Task) -> TrajectoryResult:
-        """Execute a full trajectory for the supplied task."""
-
+        """Execute a full trajectory for the supplied task. When num_rollouts > 1, runs G parallel rollouts and returns the best by total_reward."""
+        G = getattr(self.config.dataset, "num_rollouts", None) or self.num_rollouts
+        if G > 1:
+            return await self._run_multi_rollout_task(task, num_rollouts=G)
         return await self._run_standard_task(task)
 
     # ------------------------------------------------------------------
@@ -434,7 +437,7 @@ class Environment(BaseModel, ABC):
         system_prompt = self.build_system_prompt(task)
         initial_message = self.format_initial_message(task)
 
-        turns: List[Turn] = [Turn(role="user", content=initial_message)]
+        turns: List[Turn] = [Turn(role="user", content=initial_message, turn_index=0)]
         messages: List[Dict[str, str]] = [{"role": "user", "content": initial_message}]
 
         step_rewards: List[float] = []
@@ -473,7 +476,7 @@ class Environment(BaseModel, ABC):
                     if final_answer and num_code_blocks == 0:
                         continue
 
-                    turns.append(Turn(role="assistant", content=response))
+                    turns.append(Turn(role="assistant", content=response, turn_index=len(turns)))
                     messages.append({"role": "assistant", "content": response})
 
                     if final_answer and num_code_blocks > 0:
@@ -499,9 +502,9 @@ class Environment(BaseModel, ABC):
                             print_code_block(code, language=block_type)
 
                         if block_type == "python":
-                            execution = repl.execute(code)
+                            execution = await repl.execute(code)
                         elif block_type == "bash":
-                            execution = repl.execute_bash(code)
+                            execution = await repl.execute_bash(code)
                         
                         num_code_blocks += 1
 
@@ -513,10 +516,11 @@ class Environment(BaseModel, ABC):
 
                         tool_response = self.format_tool_response(execution, code)
                         turns.append(Turn(
-                            role="tool", 
-                            content=tool_response, 
+                            role="tool",
+                            content=tool_response,
                             code=code,
-                            execution=execution
+                            execution=execution,
+                            turn_index=len(turns),
                         ))
                         messages.append({"role": "tool", "content": tool_response})
 
@@ -569,6 +573,237 @@ class Environment(BaseModel, ABC):
             print_task_result(result.success, len(result.turns), result.num_code_blocks, answer_correct)
         
         return result
+
+    async def _run_multi_rollout_task(self, task: Task, num_rollouts: int) -> TrajectoryResult:
+        """Run G parallel rollouts for one task with batched inference; persist all, return best by total_reward."""
+        G = num_rollouts
+        system_prompt = self.build_system_prompt(task)
+        initial_message = self.format_initial_message(task)
+        sub_agent_config = self.build_sub_agent_config()
+
+        # Per-rollout state
+        turns: List[List[Turn]] = [[] for _ in range(G)]
+        messages: List[List[Dict[str, str]]] = [[{"role": "user", "content": initial_message}] for _ in range(G)]
+        step_rewards: List[List[float]] = [[] for _ in range(G)]
+        total_reward: List[float] = [0.0] * G
+        num_code_blocks: List[int] = [0] * G
+        num_errors: List[int] = [0] * G
+        final_answer_text: List[Optional[str]] = [None] * G
+        session_ids: List[Optional[str]] = [None] * G
+        sandbox_states: List[Any] = [None] * G
+
+        if self._inference_service is None:
+            self._ensure_orchestrator()
+        if self._inference_service is None:
+            raise EnvironmentError("Inference service is not available")
+
+        batch_identical = getattr(
+            self._inference_service, "batch_generate_identical", None
+        )
+        batch_conversations = getattr(
+            self._inference_service, "batch_generate_conversations", None
+        )
+        if not callable(batch_identical):
+            batch_identical = None
+        if not callable(batch_conversations):
+            batch_conversations = None
+
+        async with self.repl_sessions(
+            context=self.prepare_repl_context(task),
+            sub_agent_config=sub_agent_config,
+            enable_bash=self.enable_bash_for_task(task),
+            num_sessions=G,
+        ) as repls:
+            for g in range(G):
+                session_ids[g] = getattr(repls[g], "session_id", None)
+
+            try:
+                for turn_index in range(self.config.repl.max_turns):
+                    # Batched inference
+                    if turn_index == 0:
+                        if batch_identical:
+                            responses_list = await batch_identical(
+                                prompt=initial_message,
+                                system_prompt=system_prompt,
+                                n=G,
+                            )
+                        else:
+                            responses_list = []
+                            for _ in range(G):
+                                r = await self.generate_response(
+                                    messages=[{"role": "user", "content": initial_message}],
+                                    system_prompt=system_prompt,
+                                )
+                                responses_list.append(r)
+                    else:
+                        convs = [(messages[g], system_prompt) for g in range(G)]
+                        if batch_conversations:
+                            responses_list = await batch_conversations(conversations=convs)
+                        else:
+                            responses_list = []
+                            for g in range(G):
+                                r = await self.generate_response(
+                                    messages=messages[g],
+                                    system_prompt=system_prompt,
+                                )
+                                responses_list.append(r)
+
+                    all_done = True
+                    for g in range(G):
+                        response = responses_list[g] if g < len(responses_list) else ""
+                        if not response:
+                            continue
+
+                        if parsers.has_hallucinated_repl(response):
+                            response = parsers.strip_hallucinated_repl(response)
+                        fa = parsers.extract_final_answer(response)
+                        code_blocks = parsers.extract_code_blocks(response)
+                        if fa and code_blocks:
+                            response = parsers.strip_final_answer(response)
+                            fa = None
+
+                        if fa and num_code_blocks[g] == 0:
+                            all_done = False
+                            continue
+
+                        turns[g].append(Turn(role="assistant", content=response, turn_index=len(turns[g])))
+                        messages[g].append({"role": "assistant", "content": response})
+
+                        if fa and num_code_blocks[g] > 0:
+                            final_answer_text[g] = fa
+                            continue
+
+                        if not code_blocks:
+                            accepted = self.accept_response_without_code(
+                                response, num_code_blocks=num_code_blocks[g]
+                            )
+                            if accepted is not None:
+                                final_answer_text[g] = accepted
+                            else:
+                                messages[g].append({
+                                    "role": "user",
+                                    "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished.",
+                                })
+                            all_done = False
+                            continue
+
+                        # Execute code blocks for this rollout
+                        for block_type, code in code_blocks:
+                            if block_type not in ("python", "bash"):
+                                continue
+                            if self.config.debug:
+                                print_code_block(code, language=block_type)
+                            if block_type == "python":
+                                execution = await repls[g].execute(code)
+                            else:
+                                execution = await repls[g].execute_bash(code)
+                            num_code_blocks[g] += 1
+                            reward = getattr(execution, "reward", 0.0) or 0.0
+                            step_rewards[g].append(reward)
+                            total_reward[g] += reward
+                            if getattr(execution, "error", None):
+                                num_errors[g] += 1
+                            tool_response = self.format_tool_response(execution, code)
+                            turns[g].append(Turn(role="tool", content=tool_response, code=code, execution=execution, turn_index=len(turns[g])))
+                            messages[g].append({"role": "tool", "content": tool_response})
+
+                        if final_answer_text[g] is None:
+                            all_done = False
+
+                    if all_done:
+                        break
+
+            except Exception as e:
+                logger.error("Error in multi-rollout task %s: %s", task.id, e, exc_info=True)
+                for g in range(G):
+                    if final_answer_text[g] is None:
+                        final_answer_text[g] = f"Error during rollout: {str(e)}"
+            finally:
+                for g in range(G):
+                    if "repls" in locals() and g < len(repls):
+                        sandbox_states[g] = getattr(repls[g], "state", None)
+
+        # Build TrajectoryResult for each rollout
+        results: List[TrajectoryResult] = []
+        for g in range(G):
+            was_concluded = final_answer_text[g] is not None
+            results.append(TrajectoryResult(
+                success=was_concluded,
+                final_answer=final_answer_text[g] or "",
+                turns=turns[g],
+                num_code_blocks=num_code_blocks[g],
+                system_prompt=system_prompt,
+                total_reward=total_reward[g],
+                step_rewards=step_rewards[g],
+                num_errors=num_errors[g],
+                session_id=str(session_ids[g]) if session_ids[g] is not None else None,
+                sandbox_state=sandbox_states[g],
+            ))
+
+        # Persist all G rollouts for GRPO (same task_id); store rollout metadata for training
+        if self.data_inserter:
+            for g, res in enumerate(results):
+                try:
+                    trajectory_id = await self.data_inserter.insert_trajectory(
+                        result=res,
+                        task_id=task.id,
+                        env_name=self.name,
+                        metadata={
+                            "environment": self.name,
+                            "model": self.config.main_model,
+                            "num_rollouts": G,
+                            "rollout_index": g,
+                        },
+                    )
+                    if trajectory_id and res.session_id and res.sandbox_state and hasattr(self.data_inserter, "insert_sandbox_session"):
+                        try:
+                            await self.data_inserter.insert_sandbox_session(
+                                session_state=res.sandbox_state,
+                                environment=self.name,
+                                trajectory_id=trajectory_id,
+                            )
+                        except Exception:
+                            pass
+                    if self.config.dataset.output_sharegpt and hasattr(self.data_inserter, "insert_sharegpt_dataset"):
+                        conversations = [{"from": "system", "value": res.system_prompt}]
+                        for turn in res.turns:
+                            role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
+                            conversations.append({
+                                "from": role_map.get(turn.role, "unknown"),
+                                "value": turn.content
+                            })
+                        try:
+                            await self.data_inserter.insert_sharegpt_dataset(
+                                task_id=task.id,
+                                conversations=conversations,
+                                metadata={
+                                    "env": self.name,
+                                    "success": res.success,
+                                    "final_answer": res.final_answer,
+                                    "num_code_blocks": res.num_code_blocks,
+                                    "trajectory_id": str(trajectory_id),
+                                    "num_rollouts": G,
+                                    "rollout_index": g,
+                                },
+                            )
+                        except Exception as e:
+                            logger.warning("Failed to persist ShareGPT for rollout %s task %s: %s", g, task.id, e)
+                except Exception as e:
+                    logger.warning("Failed to persist rollout for task %s: %s", task.id, e)
+
+        # Select best by total_reward
+        best_g = max(range(G), key=lambda g: total_reward[g])
+        best_result = results[best_g]
+        answer_correct = self.evaluate_answer(task, best_result)
+        self.compute_reward(best_result, answer_correct=answer_correct)
+
+        if self.config.debug:
+            if best_result.final_answer:
+                boxed = self._answer_parser.extract_from_result(best_result)
+                print_final_answer(best_result.final_answer, boxed, answer_correct)
+            print_task_result(best_result.success, len(best_result.turns), best_result.num_code_blocks, answer_correct)
+
+        return best_result
 
     # ---------------------------------------------------------------------
     # Orchestration helpers
@@ -709,36 +944,57 @@ class Environment(BaseModel, ABC):
         context: Optional[str] = None,
         enable_bash: bool = False,
         sub_agent_config: Optional[Dict[str, Any]] = None,
-    ) -> AsyncIterator[Union[REPLClient, SandboxSession]]:
-        # Use injected sandbox service if available
-        if self.services and self.services.sandbox:
-            session_id = self.services.sandbox.create_session(
-                context=context,
-                max_output_chars=self.config.repl.max_output_chars,
-                sub_agent_config=sub_agent_config,
-                enable_bash=enable_bash,
+    ) -> AsyncIterator[SandboxSession]:
+        """Create a single async sandbox session. Requires services.sandbox (inject via ServiceContainer)."""
+        if not self.services or not self.services.sandbox:
+            raise EnvironmentError(
+                "Sandbox service is required. Pass services=ServiceContainer(sandbox=...) when creating the environment."
             )
-            try:
-                yield SandboxSession(self.services.sandbox, session_id)
-            finally:
-                self.services.sandbox.delete_session(session_id)
-            return
-
-        # Fallback to legacy REPLClient
-        if REPLClient is None:
-            raise EnvironmentError("REPLClient is not available")
-
-        client = REPLClient(server_url=self.config.repl.server_url)
-        client.create_session(
+        session_id = await self.services.sandbox.create_session(
             context=context,
             max_output_chars=self.config.repl.max_output_chars,
             sub_agent_config=sub_agent_config,
             enable_bash=enable_bash,
         )
         try:
-            yield client
+            yield SandboxSession(self.services.sandbox, session_id)
         finally:
-            client.delete_session()
+            await self.services.sandbox.delete_session(session_id)
+
+    @asynccontextmanager
+    async def repl_sessions(
+        self,
+        *,
+        context: Optional[str] = None,
+        enable_bash: bool = False,
+        sub_agent_config: Optional[Dict[str, Any]] = None,
+        num_sessions: int = 1,
+    ) -> AsyncIterator[List[SandboxSession]]:
+        """Create multiple async sandbox sessions (e.g. for parallel rollouts). Requires services.sandbox."""
+        if num_sessions < 1:
+            yield []
+            return
+        if not self.services or not self.services.sandbox:
+            raise EnvironmentError(
+                "Sandbox service is required. Pass services=ServiceContainer(sandbox=...) when creating the environment."
+            )
+        session_ids: List[str] = []
+        try:
+            for _ in range(num_sessions):
+                sid = await self.services.sandbox.create_session(
+                    context=context,
+                    max_output_chars=self.config.repl.max_output_chars,
+                    sub_agent_config=sub_agent_config,
+                    enable_bash=enable_bash,
+                )
+                session_ids.append(sid)
+            yield [SandboxSession(self.services.sandbox, sid) for sid in session_ids]
+        finally:
+            for sid in session_ids:
+                try:
+                    await self.services.sandbox.delete_session(sid)
+                except Exception as e:
+                    logger.warning("Failed to delete session %s: %s", sid, e)
 
     # ------------------------------------------------------------------
     # Response parsing utilities (ported from legacy pipeline)
@@ -820,8 +1076,8 @@ class Environment(BaseModel, ABC):
                     }
                 )
 
-        # Bulk persist results
-        if self.data_inserter:
+        # Bulk persist results (skip when num_rollouts > 1: multi-rollout already persisted all G in _run_multi_rollout_task)
+        if self.data_inserter and self.num_rollouts == 1:
             persist_coros = []
             for task, result in zip(tasks, results):
                 if result:
