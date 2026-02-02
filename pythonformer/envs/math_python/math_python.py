@@ -25,6 +25,7 @@ DEFAULT_MATH_CONFIG = EnvConfig(
     main_client=LLMClientType.LITELLM,
     main_temperature=0.7,
     main_max_tokens=4096,
+    enable_reasoning=True,  # Enable <think> blocks for chain-of-thought reasoning
     repl=REPLSettings(
         server_url="http://localhost:5003",
         max_output_chars=8192,

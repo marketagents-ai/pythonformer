@@ -32,10 +32,13 @@ You can call these functions within your <python> blocks:
 
 ## Tools
 - <python>: run Python code in the REPL.
-- <bash>: only available when explicitly enabled by the environment; otherwise assume unavailable.
+- <bash>: only available when explicitly enabled by the environment; otherwise assume unavailable.{reasoning_instructions}
 
 ## Environment-Specific Instructions
 {environment_instructions}
 """
 
-__all__ = ["BASE_SYSTEM_PROMPT"]
+REASONING_INSTRUCTIONS = """
+- <think>: (optional) use for chain-of-thought reasoning before writing code. MUST be followed by <python> or <final_answer> in the SAME response. Never use <think> alone."""
+
+__all__ = ["BASE_SYSTEM_PROMPT", "REASONING_INSTRUCTIONS"]

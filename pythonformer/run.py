@@ -84,6 +84,12 @@ def main():
         action="store_true",
         help="Debug mode"
     )
+    parser.add_argument(
+        "--enable-reasoning",
+        action="store_true",
+        default=None,
+        help="Enable <think> blocks for chain-of-thought reasoning (overrides config default)"
+    )
     
     args = parser.parse_args()
     
@@ -117,6 +123,8 @@ def main():
         config.dataset.num_rollouts = args.num_rollouts
     if args.debug:
         config.debug = True
+    if args.enable_reasoning:
+        config.enable_reasoning = True
     
     print("=" * 60)
     print("Pythonformer Dataset Generation")
@@ -131,6 +139,7 @@ def main():
     print(f"Batch size:   {args.batch_size or config.dataset.batch_size} (max concurrent tasks)")
     print(f"Num rollouts: {getattr(config.dataset, 'num_rollouts', 1)} (per task)")
     print(f"Mask obs:     {config.dataset.mask_observations}")
+    print(f"Reasoning:    {'enabled' if config.enable_reasoning else 'disabled'} (<think> blocks)")
     print(f"Output:       {config.dataset.output_dir}")
     print("=" * 60)
     

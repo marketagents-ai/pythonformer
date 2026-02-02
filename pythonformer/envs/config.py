@@ -51,6 +51,67 @@ class SubLLMSettings(BaseModel):
     temperature: float = 0.7
 
 
+class RolloutTerminationPolicy(BaseModel):
+    """Configurable policies for early rollout termination.
+    
+    Focus on clear, actionable rules that prevent training on erroneous trajectories.
+    """
+    
+    model_config = ConfigDict(validate_assignment=True)
+    
+    # Format adherence (PRIMARY POLICY - bare minimum quality)
+    terminate_on_format_violation: bool = Field(
+        default=True,
+        description="Terminate immediately if model violates format rules (hallucinated tags, malformed XML)"
+    )
+    max_format_violations: int = Field(
+        default=1,
+        ge=0,
+        description="Maximum number of format violations before termination (if not immediate)"
+    )
+    
+    # Error-based termination (PRIMARY POLICIES)
+    max_consecutive_errors: int = Field(
+        default=3,
+        ge=1,
+        description="Terminate after N consecutive code execution errors (syntax, runtime, etc.)"
+    )
+    max_total_errors: int = Field(
+        default=5,
+        ge=1,
+        description="Terminate after N total errors in the rollout, regardless of recovery"
+    )
+    
+    # Turn-based termination
+    enable_max_turns_termination: bool = Field(
+        default=True,
+        description="Terminate when max_turns reached without final answer (already implicit, but tracked)"
+    )
+    
+    # Code quality filters
+    min_code_blocks_before_answer: int = Field(
+        default=1,
+        ge=0,
+        description="Require at least N successful code executions before accepting final answer"
+    )
+    
+    # Comparative termination (TODO - Future Enhancement)
+    enable_comparative_termination: bool = Field(
+        default=False,
+        description="[TODO] Enable termination based on comparison with other rollouts in batch"
+    )
+    comparative_error_threshold: int = Field(
+        default=3,
+        ge=1,
+        description="[TODO] If enabled, terminate if this rollout has N more errors than the best rollout"
+    )
+    comparative_turn_threshold: int = Field(
+        default=3,
+        ge=1,
+        description="[TODO] If enabled, terminate if this rollout is N turns behind best completed rollout"
+    )
+
+
 class DatasetSettings(BaseModel):
     """Dataset ingestion and output controls."""
 
@@ -94,9 +155,17 @@ class EnvConfig(BaseModel):
     main_client: LLMClientType = LLMClientType.OPENAI
     main_temperature: float = 0.7
     main_max_tokens: int = 8192
+    enable_reasoning: bool = Field(
+        default=False,
+        description="Allow model to use <think>...</think> blocks for chain-of-thought reasoning"
+    )
     repl: REPLSettings = Field(default_factory=REPLSettings)
     sub_llm: SubLLMSettings = Field(default_factory=SubLLMSettings)
     dataset: DatasetSettings = Field(default_factory=DatasetSettings)
+    rollout_termination_policy: RolloutTerminationPolicy = Field(
+        default_factory=RolloutTerminationPolicy,
+        description="Policy for early termination of failing rollouts"
+    )
     debug: bool = False
 
     def get_llm_client(self):
@@ -127,4 +196,5 @@ __all__ = [
     "DatasetSettings",
     "REPLSettings",
     "SubLLMSettings",
+    "RolloutTerminationPolicy",
 ]

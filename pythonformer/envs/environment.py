@@ -14,6 +14,7 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, Union
 
 from pydantic import BaseModel, Field, PrivateAttr
@@ -27,6 +28,8 @@ from pythonformer.core.models import (
     SimpleEqualityVerifier,
     TrajectoryResult,
     Turn,
+    RolloutStatus,
+    RolloutState,
 )
 from pythonformer.core.services import ServiceContainer, SandboxService, InferenceService
 if False:  # Type checking only
@@ -326,8 +329,14 @@ class Environment(BaseModel, ABC):
     # ------------------------------------------------------------------
     def build_system_prompt(self, task: Task) -> str:
         instructions = self.get_environment_instructions(task)
+        reasoning_instructions = ""
+        if self.config.enable_reasoning:
+            from .prompts import REASONING_INSTRUCTIONS
+            reasoning_instructions = REASONING_INSTRUCTIONS
+        
         return BASE_SYSTEM_PROMPT.format(
             max_output=self.config.repl.max_output_chars,
+            reasoning_instructions=reasoning_instructions,
             environment_instructions=instructions.strip() if instructions else "(No additional instructions.)",
         )
 
@@ -431,6 +440,58 @@ class Environment(BaseModel, ABC):
         )
 
     # ------------------------------------------------------------------
+    # Rollout termination policy checker
+    # ------------------------------------------------------------------
+    def _check_termination_policy(
+        self,
+        state: RolloutState,
+        all_states: List[RolloutState],
+        turn_idx: int,
+    ) -> Tuple[bool, Optional[str]]:
+        """Check if rollout should be terminated based on policy.
+        
+        Focuses on clear, actionable rules to avoid training on erroneous trajectories.
+        
+        Args:
+            state: Current rollout state
+            all_states: All rollout states in batch (for comparative policies)
+            turn_idx: Current turn index
+        
+        Returns:
+            (should_terminate, reason)
+        """
+        policy = self.config.rollout_termination_policy
+        
+        # 0. FORMAT VIOLATIONS (highest priority - bare minimum quality)
+        if policy.terminate_on_format_violation and state.num_format_violations > 0:
+            return True, f"Format violation: hallucinated system tags (count: {state.num_format_violations})"
+        
+        if state.num_format_violations >= policy.max_format_violations:
+            return True, f"Format violations: {state.num_format_violations}/{policy.max_format_violations}"
+        
+        # 1. CONSECUTIVE ERRORS (Primary policy)
+        if state.consecutive_errors >= policy.max_consecutive_errors:
+            return True, f"Consecutive errors: {state.consecutive_errors}/{policy.max_consecutive_errors}"
+        
+        # 2. TOTAL ERRORS (Primary policy)
+        if state.num_errors >= policy.max_total_errors:
+            return True, f"Total errors: {state.num_errors}/{policy.max_total_errors}"
+        
+        # 3. MAX TURNS WITHOUT PROGRESS (Implicit, tracked for metadata)
+        if policy.enable_max_turns_termination and turn_idx >= self.config.repl.max_turns - 1:
+            if state.num_code_blocks == 0:
+                return True, "Max turns reached without any successful code execution"
+        
+        # 4. COMPARATIVE TERMINATION (TODO - Future Enhancement)
+        # Not implemented in MVP. Placeholder for future work.
+        # Potential rules:
+        # - Terminate if significantly more errors than best rollout
+        # - Terminate if a rollout completed and this one is far behind
+        # - Terminate if reward gap exceeds threshold
+        
+        return False, None
+
+    # ------------------------------------------------------------------
     # Default execution loop
     # ------------------------------------------------------------------
     async def _run_standard_task(self, task: Task) -> TrajectoryResult:
@@ -463,22 +524,36 @@ class Environment(BaseModel, ABC):
                     if not response:
                         break
 
-                    if parsers.has_hallucinated_repl(response):
-                        response = parsers.strip_hallucinated_repl(response)
+                    # Strip hallucinated system tags (allow <think> if enabled)
+                    if parsers.has_hallucinated_repl(response, allow_think=self.config.enable_reasoning):
+                        response = parsers.strip_hallucinated_repl(response, allow_think=self.config.enable_reasoning)
 
                     final_answer = parsers.extract_final_answer(response)
                     code_blocks = parsers.extract_code_blocks(response)
 
+                    # CRITICAL: If both final_answer and code_blocks present, strip final_answer
+                    # This prevents the model from continuing after providing an answer
                     if final_answer and code_blocks:
                         response = parsers.strip_final_answer(response)
                         final_answer = None
 
+                    # Reject final_answer if no code has been executed yet
                     if final_answer and num_code_blocks == 0:
                         continue
+
+                    # If reasoning is enabled and response ONLY contains <think> without code or final_answer,
+                    # this is an invalid format - terminate the rollout
+                    if self.config.enable_reasoning and not code_blocks and not final_answer:
+                        think_blocks = parsers.extract_think_blocks(response)
+                        if think_blocks:
+                            # Invalid format: <think> must be followed by <python> or <final_answer> in same response
+                            logger.warning(f"Invalid format: response contains only <think> blocks without code or final_answer")
+                            break
 
                     turns.append(Turn(role="assistant", content=response, turn_index=len(turns)))
                     messages.append({"role": "assistant", "content": response})
 
+                    # BREAK IMMEDIATELY if we have a valid final answer
                     if final_answer and num_code_blocks > 0:
                         final_answer_text = final_answer
                         break
@@ -490,6 +565,7 @@ class Environment(BaseModel, ABC):
                             break
                         
                         # Prompt assistant to provide code if it just talked without action
+                        # (Note: <think>-only responses are already handled above)
                         messages.append({"role": "user", "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished."})
                         continue
 
@@ -654,8 +730,8 @@ class Environment(BaseModel, ABC):
                         if not response:
                             continue
 
-                        if parsers.has_hallucinated_repl(response):
-                            response = parsers.strip_hallucinated_repl(response)
+                        if parsers.has_hallucinated_repl(response, allow_think=self.config.enable_reasoning):
+                            response = parsers.strip_hallucinated_repl(response, allow_think=self.config.enable_reasoning)
                         fa = parsers.extract_final_answer(response)
                         code_blocks = parsers.extract_code_blocks(response)
                         if fa and code_blocks:
@@ -665,6 +741,16 @@ class Environment(BaseModel, ABC):
                         if fa and num_code_blocks[g] == 0:
                             all_done = False
                             continue
+
+                        # If reasoning is enabled and response ONLY contains <think> without code or final_answer,
+                        # this is an invalid format - mark this rollout as done (failed)
+                        if self.config.enable_reasoning and not code_blocks and not fa:
+                            think_blocks = parsers.extract_think_blocks(response)
+                            if think_blocks:
+                                # Invalid format: <think> must be followed by <python> or <final_answer> in same response
+                                logger.warning(f"Rollout {g}: Invalid format - response contains only <think> blocks")
+                                final_answer_text[g] = "Invalid format: <think> without code or final_answer"
+                                continue
 
                         turns[g].append(Turn(role="assistant", content=response, turn_index=len(turns[g])))
                         messages[g].append({"role": "assistant", "content": response})
