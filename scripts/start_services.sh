@@ -2,6 +2,7 @@
 
 # Pythonformer Service Management Script
 # Starts Docker DB, Sandbox REPL Server, and Dashboard
+# NOTE: Activate your conda environment before running this script
 
 # Get project root
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,6 +16,9 @@ fi
 DB_PORT=${DB_PORT:-5433}
 SANDBOX_PORT=${SANDBOX_PORT:-5003}
 DASHBOARD_PORT=${DASHBOARD_PORT:-8000}
+
+echo "=== Pythonformer Service Startup ==="
+echo ""
 
 echo "--- Stopping existing sandbox and dashboard ---"
 # Stop by saved PIDs
@@ -41,6 +45,7 @@ for port in $SANDBOX_PORT $DASHBOARD_PORT; do
     fi
 done
 sleep 1
+echo ""
 echo "--- Checking Services ---"
 
 # Helper function to check if a port is in use
@@ -73,33 +78,53 @@ else
 fi
 
 # 2. Initialize Database Schema (only meaningful when DB is or was started)
-echo "Checking Database Schema..."
-if python3 scripts/init_db.py 2>/dev/null; then
-    DB_AVAILABLE=true
-else
-    if [ "$DB_AVAILABLE" = false ]; then
-        echo "Database not available (Docker not running or not ready). Dashboard will start but cannot load data."
+if [ "$DB_AVAILABLE" = true ]; then
+    echo "Initializing Database Schema..."
+    if python scripts/init_db.py 2>&1 | tee -a init_db.log; then
+        echo "✓ Database schema initialized successfully"
     else
-        echo "Warning: Database schema init returned non-zero. Might already be initialized."
+        echo "⚠ Database schema init returned non-zero (might already be initialized)"
     fi
+else
+    echo "⚠ Skipping database initialization (Docker not available)"
 fi
+echo ""
 
 # 3. Start Sandbox REPL Server
 echo "Starting Sandbox REPL Server on port $SANDBOX_PORT..."
-python3 -m pythonformer.core.services.sandboxes.server --port "$SANDBOX_PORT" > sandbox_server.log 2>&1 &
+python -m pythonformer.core.services.sandboxes.server --port "$SANDBOX_PORT" > sandbox_server.log 2>&1 &
 echo $! > .sandbox.pid
-sleep 1
+sleep 2
+
+# Verify sandbox started
+if lsof -nP -iTCP:$SANDBOX_PORT -sTCP:LISTEN > /dev/null 2>&1; then
+    echo "✓ Sandbox REPL Server running on port $SANDBOX_PORT"
+else
+    echo "✗ Failed to start Sandbox REPL Server (check sandbox_server.log)"
+fi
+echo ""
 
 # 4. Start Dashboard
 echo "Starting Dashboard on port $DASHBOARD_PORT..."
-python3 -m uvicorn pythonformer.core.dashboard.app:app --host 0.0.0.0 --port "$DASHBOARD_PORT" > dashboard.log 2>&1 &
+python -m uvicorn pythonformer.core.dashboard.app:app --host 0.0.0.0 --port "$DASHBOARD_PORT" > dashboard.log 2>&1 &
 echo $! > .dashboard.pid
 sleep 2
 
-echo "--- Services Ready ---"
-echo "Database:  localhost:$DB_PORT $([ "$DB_AVAILABLE" = true ] && echo '(available)' || echo '(not running - start Docker for dashboard data)')"
+# Verify dashboard started
+if lsof -nP -iTCP:$DASHBOARD_PORT -sTCP:LISTEN > /dev/null 2>&1; then
+    echo "✓ Dashboard running on port $DASHBOARD_PORT"
+else
+    echo "✗ Failed to start Dashboard (check dashboard.log)"
+fi
+echo ""
+
+echo "=== Services Ready ==="
+echo "Database:  localhost:$DB_PORT $([ "$DB_AVAILABLE" = true ] && echo '✓' || echo '✗ (start Docker)')"
 echo "Sandbox:   localhost:$SANDBOX_PORT"
 echo "Dashboard: http://localhost:$DASHBOARD_PORT"
+echo ""
+echo "Logs: sandbox_server.log, dashboard.log, init_db.log"
+echo "To stop: kill \$(cat .sandbox.pid .dashboard.pid 2>/dev/null)"
 echo ""
 
 # 5. Open Dashboard in browser (macOS)
@@ -107,6 +132,3 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
     echo "Opening Dashboard in browser..."
     open "http://localhost:$DASHBOARD_PORT"
 fi
-
-echo "Logs: sandbox_server.log, dashboard.log"
-echo "To stop: kill \$(cat .sandbox.pid .dashboard.pid 2>/dev/null)"
