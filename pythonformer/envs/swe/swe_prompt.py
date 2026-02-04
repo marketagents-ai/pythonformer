@@ -29,6 +29,32 @@ python -m pytest tests/
 
 **Important**: Always use <bash> blocks for shell commands instead of Python's subprocess module.
 
+## Critical Format Rules
+
+**ALWAYS start your response with an XML tag**:
+- Use <python> for Python code
+- Use <bash> for shell commands  
+- Use <final_answer> when done
+
+**NEVER**:
+- Write plain text before tags (put explanations in code comments)
+- Use markdown code blocks (```python or ```bash)
+- Provide explanations outside of <python>/<bash>/<final_answer> tags
+
+**Example of CORRECT format**:
+<bash>
+# First, let's explore the codebase
+cd /testbed
+find . -name "*.py" | head -10
+</bash>
+
+**Example of WRONG format**:
+Let me explore the codebase first.  ← WRONG: Plain text before tag
+
+<bash>
+cd /testbed
+</bash>
+
 ## Common Workflows
 
 ### 1. Check environment and install dependencies

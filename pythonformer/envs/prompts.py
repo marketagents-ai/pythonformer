@@ -18,7 +18,10 @@ print(result)
 The answer is \\boxed{{4}}.
 </final_answer>
 
-## Critical Rules
+## Critical Format Rules
+- **ALWAYS start your response with an XML tag**: {allowed_tags}
+- **NEVER write plain text before tags**: All explanations must be inside code comments or <final_answer>
+- **NEVER use markdown code blocks**: Use XML tags (<python>, <bash>) instead of ```python or ```bash
 - Never include <final_answer> in the same response as a <python> block.
 - Never produce <repl>, <state>, or <sub_agent> tags yourself; the system provides them after execution.
 - Always include the final result inside \\boxed{{...}} for automatic validation.
@@ -41,4 +44,17 @@ You can call these functions within your <python> blocks:
 REASONING_INSTRUCTIONS = """
 - <think>: REQUIRED for chain-of-thought reasoning before writing code or providing final answer. MUST be followed by <python> or <final_answer> in the SAME response. Never use <think> alone."""
 
-__all__ = ["BASE_SYSTEM_PROMPT", "REASONING_INSTRUCTIONS"]
+# Format for allowed_tags based on reasoning and bash settings
+ALLOWED_TAGS_WITH_REASONING_AND_BASH = "<think>, <python>, <bash>, or <final_answer>"
+ALLOWED_TAGS_WITH_REASONING_NO_BASH = "<think>, <python>, or <final_answer>"
+ALLOWED_TAGS_NO_REASONING_WITH_BASH = "<python>, <bash>, or <final_answer>"
+ALLOWED_TAGS_NO_REASONING_NO_BASH = "<python> or <final_answer>"
+
+__all__ = [
+    "BASE_SYSTEM_PROMPT",
+    "REASONING_INSTRUCTIONS",
+    "ALLOWED_TAGS_WITH_REASONING_AND_BASH",
+    "ALLOWED_TAGS_WITH_REASONING_NO_BASH",
+    "ALLOWED_TAGS_NO_REASONING_WITH_BASH",
+    "ALLOWED_TAGS_NO_REASONING_NO_BASH",
+]

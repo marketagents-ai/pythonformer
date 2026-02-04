@@ -331,14 +331,33 @@ class Environment(BaseModel, ABC):
     def build_system_prompt(self, task: Task) -> str:
         instructions = self.get_environment_instructions(task)
         reasoning_instructions = ""
+        
+        # Determine allowed tags based on config
+        from .prompts import (
+            REASONING_INSTRUCTIONS,
+            ALLOWED_TAGS_WITH_REASONING_AND_BASH,
+            ALLOWED_TAGS_WITH_REASONING_NO_BASH,
+            ALLOWED_TAGS_NO_REASONING_WITH_BASH,
+            ALLOWED_TAGS_NO_REASONING_NO_BASH,
+        )
+        
         if self.config.enable_reasoning:
-            from .prompts import REASONING_INSTRUCTIONS
             reasoning_instructions = REASONING_INSTRUCTIONS
+            if self.enable_bash_for_task(task):
+                allowed_tags = ALLOWED_TAGS_WITH_REASONING_AND_BASH
+            else:
+                allowed_tags = ALLOWED_TAGS_WITH_REASONING_NO_BASH
+        else:
+            if self.enable_bash_for_task(task):
+                allowed_tags = ALLOWED_TAGS_NO_REASONING_WITH_BASH
+            else:
+                allowed_tags = ALLOWED_TAGS_NO_REASONING_NO_BASH
         
         return BASE_SYSTEM_PROMPT.format(
             max_output=self.config.repl.max_output_chars,
             reasoning_instructions=reasoning_instructions,
             environment_instructions=instructions.strip() if instructions else "(No additional instructions.)",
+            allowed_tags=allowed_tags,
         )
 
     def get_environment_instructions(self, task: Task) -> str:
@@ -1075,7 +1094,41 @@ class Environment(BaseModel, ABC):
                                     # Skip adding this correction prompt
                                     continue
                                 
-                                # Validate: consecutive messages from same role should not happen
+                                # Reject assistant messages with markdown code blocks (should use XML tags)
+                                if turn.role == "assistant":
+                                    import re
+                                    if re.search(r"```(?:python|py|bash|sh)", turn.content):
+                                        logger.warning(
+                                            f"ShareGPT validation failed for task {task.id}: "
+                                            f"assistant message contains markdown code blocks (should use XML tags). Skipping insertion."
+                                        )
+                                        break
+                                    
+                                    # Reject assistant messages with leading plain text (should start with tags)
+                                    # Allow: <python>, <bash>, <think>, <final_answer>
+                                    # Reject: Plain text before any tags
+                                    content_stripped = turn.content.lstrip()
+                                    if content_stripped and not content_stripped.startswith(('<python>', '<bash>', '<think>', '<final_answer>')):
+                                        # Check if there are any valid tags later in the content
+                                        has_code_tags = bool(re.search(r'<(?:python|bash)>', content_stripped))
+                                        has_final_answer = bool(re.search(r'<final_answer>', content_stripped))
+                                        
+                                        if has_code_tags or has_final_answer:
+                                            logger.warning(
+                                                f"ShareGPT validation failed for task {task.id}: "
+                                                f"assistant message has plain text before tags (should start with <python>, <bash>, <think>, or <final_answer>). Skipping insertion."
+                                            )
+                                            break
+                                
+                                # Handle consecutive tool messages (multiple code blocks in one response)
+                                # Merge them into a single tool message for ShareGPT format
+                                if sharegpt_role == "tool" and prev_role == "tool":
+                                    # Append to the previous tool message
+                                    if conversations and conversations[-1]["from"] == "tool":
+                                        conversations[-1]["value"] += "\n\n" + turn.content
+                                    continue
+                                
+                                # Validate: consecutive messages from same role should not happen (except tool, handled above)
                                 if sharegpt_role == prev_role:
                                     logger.warning(
                                         f"ShareGPT validation failed for task {task.id}: "

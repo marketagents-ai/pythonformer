@@ -16,6 +16,8 @@ REPL_TAG_PATTERN = re.compile(r"<repl>")
 STATE_TAG_PATTERN = re.compile(r"<state>")
 SUB_AGENT_TAG_PATTERN = re.compile(r"<sub_agent")
 THINK_TAG_PATTERN = re.compile(r"<think>.*?</think>", re.DOTALL)
+# Also detect orphaned think tags (opening or closing without pair)
+ORPHANED_THINK_PATTERN = re.compile(r"(?:^|[^<])(?:</think>|<think>(?!.*?</think>))", re.DOTALL)
 
 
 def extract_python_blocks(text: str) -> List[str]:
@@ -82,7 +84,7 @@ def has_hallucinated_repl(text: str, allow_think: bool = False) -> bool:
     )
     
     if not allow_think:
-        has_system_tags = has_system_tags or bool(THINK_TAG_PATTERN.search(text))
+        has_system_tags = has_system_tags or bool(THINK_TAG_PATTERN.search(text)) or bool(ORPHANED_THINK_PATTERN.search(text))
     
     return has_system_tags
 
@@ -100,6 +102,9 @@ def strip_hallucinated_repl(text: str, allow_think: bool = False) -> str:
     
     if not allow_think:
         cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL)
+        # Also remove orphaned think tags
+        cleaned = re.sub(r"</think>", "", cleaned)
+        cleaned = re.sub(r"<think>", "", cleaned)
     
     return cleaned.strip()
 
