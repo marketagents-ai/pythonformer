@@ -30,6 +30,8 @@ TABLES_TO_CLEAR = [
     "executions",
     "turns",
     "trajectories",
+    "rollouts",
+    "rollout_groups",
     "sandbox_sessions",
     "sharegpt_datasets",
     "requests",
