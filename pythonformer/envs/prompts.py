@@ -39,6 +39,6 @@ You can call these functions within your <python> blocks:
 """
 
 REASONING_INSTRUCTIONS = """
-- <think>: (optional) use for chain-of-thought reasoning before writing code. MUST be followed by <python> or <final_answer> in the SAME response. Never use <think> alone."""
+- <think>: REQUIRED for chain-of-thought reasoning before writing code or providing final answer. MUST be followed by <python> or <final_answer> in the SAME response. Never use <think> alone."""
 
 __all__ = ["BASE_SYSTEM_PROMPT", "REASONING_INSTRUCTIONS"]

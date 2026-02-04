@@ -159,6 +159,11 @@ class EnvConfig(BaseModel):
         default=False,
         description="Allow model to use <think>...</think> blocks for chain-of-thought reasoning"
     )
+    enable_correction_feedback: bool = Field(
+        default=False,
+        description="If True, add correction prompts when model responds without code. "
+                   "If False, terminate rollout immediately (recommended for RL training with parallel rollouts)."
+    )
     repl: REPLSettings = Field(default_factory=REPLSettings)
     sub_llm: SubLLMSettings = Field(default_factory=SubLLMSettings)
     dataset: DatasetSettings = Field(default_factory=DatasetSettings)

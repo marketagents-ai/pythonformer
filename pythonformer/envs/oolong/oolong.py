@@ -16,6 +16,7 @@ from ..config import (
     SubLLMSettings,
 )
 from ..environment import Environment, EnvironmentError, Task, register_environment
+from ..workspace_utils import format_single_file_context
 
 
 INSTRUCTIONS = (
@@ -29,8 +30,8 @@ INSTRUCTIONS = (
 )
 
 CONTEXT_FILENAME = "context.txt"
-# Smaller chunks to avoid REPL server 500 (request/execution size or timeout)
-CONTEXT_CHUNK_SIZE = 4_000
+# Larger chunks for efficiency (REPL can handle up to ~1MB per request)
+CONTEXT_CHUNK_SIZE = 100_000
 
 
 DEFAULT_OOLONG_CONFIG = EnvConfig(
@@ -185,8 +186,15 @@ class OolongEnv(Environment):
             return prompt
 
         context_length = len(task.context)
-        file_descriptor = self._format_context_file_descriptor(context_length)
-        return f"{prompt}{file_descriptor}"
+        instructions = self.get_environment_instructions(task)
+        
+        return format_single_file_context(
+            prompt=prompt,
+            filename=CONTEXT_FILENAME,
+            content_length=context_length,
+            file_type="txt",
+            instructions=instructions if instructions else None,
+        )
 
     def prepare_repl_context(self, task: Task) -> Optional[str]:  # type: ignore[override]
         # Provide context so our overridden session can upload it manually.
@@ -196,14 +204,6 @@ class OolongEnv(Environment):
         if not self.config.dataset.include_instructions:
             return ""
         return INSTRUCTIONS
-
-    @staticmethod
-    def _format_context_file_descriptor(context_length: int) -> str:
-        return (
-            f"\n\n<file name=\"{CONTEXT_FILENAME}\" type=\"txt\" chars=\"{context_length}\">\n"
-            "[Content saved to workspace - use read_file('context.txt') to load]\n"
-            "</file>"
-        )
 
     @staticmethod
     def _generate_context_write_snippets(context: str) -> List[str]:

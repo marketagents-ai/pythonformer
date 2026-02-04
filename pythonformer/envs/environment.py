@@ -30,6 +30,7 @@ from pythonformer.core.models import (
     Turn,
     RolloutStatus,
     RolloutState,
+    RolloutGroup,
 )
 from pythonformer.core.services import ServiceContainer, SandboxService, InferenceService
 if False:  # Type checking only
@@ -549,6 +550,16 @@ class Environment(BaseModel, ABC):
                             # Invalid format: <think> must be followed by <python> or <final_answer> in same response
                             logger.warning(f"Invalid format: response contains only <think> blocks without code or final_answer")
                             break
+                    
+                    # If reasoning is enabled and response has code/final_answer but NO <think>, this is invalid
+                    # PRODUCTION APPROACH: Terminate immediately, don't try to recover (format violation for RL training)
+                    if self.config.enable_reasoning and (code_blocks or final_answer):
+                        think_blocks = parsers.extract_think_blocks(response)
+                        if not think_blocks:
+                            # Invalid format: when reasoning enabled, <think> is REQUIRED before <python> or <final_answer>
+                            logger.warning(f"Format violation: response has code/final_answer but missing required <think> block")
+                            # Terminate rollout - this trajectory will be filtered from training data
+                            break
 
                     turns.append(Turn(role="assistant", content=response, turn_index=len(turns)))
                     messages.append({"role": "assistant", "content": response})
@@ -564,10 +575,15 @@ class Environment(BaseModel, ABC):
                             final_answer_text = accepted
                             break
                         
-                        # Prompt assistant to provide code if it just talked without action
-                        # (Note: <think>-only responses are already handled above)
-                        messages.append({"role": "user", "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished."})
-                        continue
+                        # Check if correction feedback is enabled
+                        if self.config.enable_correction_feedback:
+                            # Add correction prompt to help model recover
+                            messages.append({"role": "user", "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished."})
+                            continue
+                        else:
+                            # Terminate rollout immediately (recommended for RL training)
+                            logger.debug("Rollout terminated: model responded without code blocks (enable_correction_feedback=False)")
+                            break
 
                     for block_type, code in code_blocks:
                         if block_type not in ("python", "bash"):
@@ -616,8 +632,8 @@ class Environment(BaseModel, ABC):
 
             except Exception as e:
                 logger.error(f"Error in task rollout {task.id}: {e}", exc_info=True)
-                if not final_answer_text:
-                    final_answer_text = f"Error during rollout: {str(e)}"
+                # Don't set final_answer_text - let it remain None to mark as failure
+                # final_answer_text should only be set when model provides <final_answer>
             
             finally:
                 # Capture final sandbox state
@@ -658,7 +674,7 @@ class Environment(BaseModel, ABC):
         sub_agent_config = self.build_sub_agent_config()
 
         # Per-rollout state
-        turns: List[List[Turn]] = [[] for _ in range(G)]
+        turns: List[List[Turn]] = [[Turn(role="user", content=initial_message, turn_index=0)] for _ in range(G)]
         messages: List[List[Dict[str, str]]] = [[{"role": "user", "content": initial_message}] for _ in range(G)]
         step_rewards: List[List[float]] = [[] for _ in range(G)]
         total_reward: List[float] = [0.0] * G
@@ -667,6 +683,27 @@ class Environment(BaseModel, ABC):
         final_answer_text: List[Optional[str]] = [None] * G
         session_ids: List[Optional[str]] = [None] * G
         sandbox_states: List[Any] = [None] * G
+        
+        # Phase 4: Create rollout group and rollout states for tracking
+        rollout_group_id = None
+        rollout_states: List[RolloutState] = []
+        if self.data_inserter and hasattr(self.data_inserter, 'insert_rollout_group'):
+            try:
+                group = RolloutGroup(
+                    task_id=task.id,
+                    environment=self.name,
+                    num_rollouts=G,
+                    config={
+                        "termination_policy": self.config.rollout_termination_policy.model_dump() if hasattr(self.config, 'rollout_termination_policy') else {},
+                        "reward_function": self.reward_function_name or getattr(self.config.dataset, "reward_function", None),
+                        "max_turns": self.config.repl.max_turns,
+                    }
+                )
+                rollout_group_id = await self.data_inserter.insert_rollout_group(group)
+                logger.info(f"Created rollout group {rollout_group_id} for task {task.id}")
+            except Exception as e:
+                logger.warning(f"Failed to create rollout group: {e}")
+                rollout_group_id = None
 
         if self._inference_service is None:
             self._ensure_orchestrator()
@@ -692,6 +729,23 @@ class Environment(BaseModel, ABC):
         ) as repls:
             for g in range(G):
                 session_ids[g] = getattr(repls[g], "session_id", None)
+            
+            # Phase 4: Create rollout states for each rollout
+            if rollout_group_id and self.data_inserter and hasattr(self.data_inserter, 'insert_rollout'):
+                try:
+                    for g in range(G):
+                        state = RolloutState(
+                            rollout_id=g,
+                            status=RolloutStatus.ACTIVE,
+                            session_id=session_ids[g],
+                            started_at=datetime.now(timezone.utc)
+                        )
+                        state_id = await self.data_inserter.insert_rollout(state, rollout_group_id)
+                        rollout_states.append(state)
+                        logger.debug(f"Created rollout state {state_id} for rollout {g}")
+                except Exception as e:
+                    logger.warning(f"Failed to create rollout states: {e}")
+                    rollout_states = []
 
             try:
                 for turn_index in range(self.config.repl.max_turns):
@@ -712,20 +766,36 @@ class Environment(BaseModel, ABC):
                                 )
                                 responses_list.append(r)
                     else:
-                        convs = [(messages[g], system_prompt) for g in range(G)]
+                        # Only generate responses for rollouts that haven't concluded
+                        active_indices = [g for g in range(G) if final_answer_text[g] is None]
+                        
+                        if not active_indices:
+                            # All rollouts concluded
+                            break
+                            
+                        convs = [(messages[g], system_prompt) for g in active_indices]
                         if batch_conversations:
-                            responses_list = await batch_conversations(conversations=convs)
+                            active_responses = await batch_conversations(conversations=convs)
+                            # Map responses back to their rollout indices
+                            responses_list = [""] * G
+                            for idx, g in enumerate(active_indices):
+                                if idx < len(active_responses):
+                                    responses_list[g] = active_responses[idx]
                         else:
-                            responses_list = []
-                            for g in range(G):
+                            responses_list = [""] * G
+                            for g in active_indices:
                                 r = await self.generate_response(
                                     messages=messages[g],
                                     system_prompt=system_prompt,
                                 )
-                                responses_list.append(r)
+                                responses_list[g] = r
 
                     all_done = True
                     for g in range(G):
+                        # Skip rollouts that have already concluded (either success or failure)
+                        if final_answer_text[g] is not None:
+                            continue
+                            
                         response = responses_list[g] if g < len(responses_list) else ""
                         if not response:
                             continue
@@ -749,7 +819,50 @@ class Environment(BaseModel, ABC):
                             if think_blocks:
                                 # Invalid format: <think> must be followed by <python> or <final_answer> in same response
                                 logger.warning(f"Rollout {g}: Invalid format - response contains only <think> blocks")
-                                final_answer_text[g] = "Invalid format: <think> without code or final_answer"
+                                
+                                # Track format violation in rollout state
+                                if rollout_states and g < len(rollout_states):
+                                    rollout_states[g].num_format_violations += 1
+                                    rollout_states[g].consecutive_format_violations += 1
+                                    rollout_states[g].last_format_violation_type = "think_only"
+                                    rollout_states[g].format_violation_history.append("think_only")
+                                    rollout_states[g].mark_failed("Format violation: <think> without code or final_answer")
+                                    
+                                    # Persist rollout state
+                                    if self.data_inserter and hasattr(self.data_inserter, 'update_rollout'):
+                                        try:
+                                            await self.data_inserter.update_rollout(rollout_states[g])
+                                        except Exception as e:
+                                            logger.warning(f"Failed to update rollout state: {e}")
+                                
+                                final_answer_text[g] = "Format violation: <think> without code or final_answer"
+                                continue
+                        
+                        # If reasoning is enabled and response has code/final_answer but NO <think>, this is invalid
+                        # PRODUCTION APPROACH: Mark as failed immediately, don't try to recover (format violation for RL training)
+                        if self.config.enable_reasoning and (code_blocks or fa):
+                            think_blocks = parsers.extract_think_blocks(response)
+                            if not think_blocks:
+                                # Invalid format: when reasoning enabled, <think> is REQUIRED before <python> or <final_answer>
+                                logger.warning(f"Rollout {g}: Format violation - response has code/final_answer but missing required <think> block")
+                                
+                                # Track format violation in rollout state
+                                if rollout_states and g < len(rollout_states):
+                                    rollout_states[g].num_format_violations += 1
+                                    rollout_states[g].consecutive_format_violations += 1
+                                    rollout_states[g].last_format_violation_type = "missing_think_block"
+                                    rollout_states[g].format_violation_history.append("missing_think_block")
+                                    rollout_states[g].mark_failed("Format violation: missing required <think> block")
+                                    
+                                    # Persist rollout state
+                                    if self.data_inserter and hasattr(self.data_inserter, 'update_rollout'):
+                                        try:
+                                            await self.data_inserter.update_rollout(rollout_states[g])
+                                        except Exception as e:
+                                            logger.warning(f"Failed to update rollout state: {e}")
+                                
+                                # Mark rollout as failed - this trajectory will be filtered from training data
+                                final_answer_text[g] = "Format violation: missing required <think> block"
                                 continue
 
                         turns[g].append(Turn(role="assistant", content=response, turn_index=len(turns[g])))
@@ -766,10 +879,17 @@ class Environment(BaseModel, ABC):
                             if accepted is not None:
                                 final_answer_text[g] = accepted
                             else:
-                                messages[g].append({
-                                    "role": "user",
-                                    "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished.",
-                                })
+                                # Check if correction feedback is enabled
+                                if self.config.enable_correction_feedback:
+                                    # Add correction prompt to help model recover
+                                    messages[g].append({
+                                        "role": "user",
+                                        "content": "[System] Please provide executable code in <python> tags to make progress, or use <final_answer> if you are finished.",
+                                    })
+                                else:
+                                    # Terminate this rollout immediately (recommended for RL training)
+                                    logger.debug(f"Rollout {g} terminated: model responded without code blocks (enable_correction_feedback=False)")
+                                    final_answer_text[g] = ""  # Mark as failed
                             all_done = False
                             continue
 
@@ -787,8 +907,40 @@ class Environment(BaseModel, ABC):
                             reward = getattr(execution, "reward", 0.0) or 0.0
                             step_rewards[g].append(reward)
                             total_reward[g] += reward
-                            if getattr(execution, "error", None):
+                            has_error = getattr(execution, "error", None) is not None
+                            if has_error:
                                 num_errors[g] += 1
+                            
+                            # Phase 4: Update rollout state after execution
+                            if rollout_states and g < len(rollout_states):
+                                # Check for format violations
+                                has_format_violation = parsers.has_hallucinated_repl(response, allow_think=self.config.enable_reasoning)
+                                format_violation_type = "hallucinated_tags" if has_format_violation else None
+                                
+                                rollout_states[g].record_execution(
+                                    success=not has_error,
+                                    reward=reward,
+                                    has_format_violation=has_format_violation,
+                                    format_violation_type=format_violation_type
+                                )
+                                rollout_states[g].num_turns = turn_index + 1
+                                
+                                # Check termination policy
+                                should_terminate, reason = self._check_termination_policy(
+                                    rollout_states[g], rollout_states, turn_index
+                                )
+                                if should_terminate:
+                                    rollout_states[g].mark_failed(reason)
+                                    final_answer_text[g] = f"Terminated: {reason}"
+                                    logger.info(f"Rollout {g} terminated: {reason}")
+                                
+                                # Persist rollout state update
+                                if self.data_inserter and hasattr(self.data_inserter, 'update_rollout'):
+                                    try:
+                                        await self.data_inserter.update_rollout(rollout_states[g])
+                                    except Exception as e:
+                                        logger.warning(f"Failed to update rollout state: {e}")
+                            
                             tool_response = self.format_tool_response(execution, code)
                             turns[g].append(Turn(role="tool", content=tool_response, code=code, execution=execution, turn_index=len(turns[g])))
                             messages[g].append({"role": "tool", "content": tool_response})
@@ -801,9 +953,8 @@ class Environment(BaseModel, ABC):
 
             except Exception as e:
                 logger.error("Error in multi-rollout task %s: %s", task.id, e, exc_info=True)
-                for g in range(G):
-                    if final_answer_text[g] is None:
-                        final_answer_text[g] = f"Error during rollout: {str(e)}"
+                # Don't set final_answer_text - let it remain None to mark as failure
+                # final_answer_text should only be set when model provides <final_answer>
             finally:
                 for g in range(G):
                     if "repls" in locals() and g < len(repls):
@@ -813,6 +964,21 @@ class Environment(BaseModel, ABC):
         results: List[TrajectoryResult] = []
         for g in range(G):
             was_concluded = final_answer_text[g] is not None
+            
+            # Phase 4: Mark rollout as completed if it finished successfully
+            if rollout_states and g < len(rollout_states):
+                if was_concluded and rollout_states[g].status == RolloutStatus.ACTIVE:
+                    rollout_states[g].mark_completed()
+                elif not was_concluded and rollout_states[g].status == RolloutStatus.ACTIVE:
+                    rollout_states[g].mark_timeout()
+                
+                # Update final state
+                if self.data_inserter and hasattr(self.data_inserter, 'update_rollout'):
+                    try:
+                        await self.data_inserter.update_rollout(rollout_states[g])
+                    except Exception as e:
+                        logger.warning(f"Failed to update final rollout state: {e}")
+            
             results.append(TrajectoryResult(
                 success=was_concluded,
                 final_answer=final_answer_text[g] or "",
@@ -824,70 +990,175 @@ class Environment(BaseModel, ABC):
                 num_errors=num_errors[g],
                 session_id=str(session_ids[g]) if session_ids[g] is not None else None,
                 sandbox_state=sandbox_states[g],
+                rollout_id=rollout_states[g].id if rollout_states and g < len(rollout_states) else None,
+                rollout_group_id=rollout_group_id,
+                rollout_index=g,
             ))
+
+        # Evaluate and compute rewards for ALL rollouts BEFORE persisting
+        for g, res in enumerate(results):
+            answer_correct = self.evaluate_answer(task, res)
+            self.compute_reward(res, answer_correct=answer_correct)
+            res.answer_correct = answer_correct
 
         # Persist all G rollouts for GRPO (same task_id); store rollout metadata for training
         if self.data_inserter:
             for g, res in enumerate(results):
                 try:
+                    # Merge task metadata (includes expected_answer) with rollout metadata
+                    merged_metadata = {
+                        "environment": self.name,
+                        "model": self.config.main_model,
+                        "num_rollouts": G,
+                        "rollout_index": g,
+                    }
+                    if task.metadata:
+                        merged_metadata.update(task.metadata)
+                    
                     trajectory_id = await self.data_inserter.insert_trajectory(
                         result=res,
                         task_id=task.id,
                         env_name=self.name,
-                        metadata={
-                            "environment": self.name,
-                            "model": self.config.main_model,
-                            "num_rollouts": G,
-                            "rollout_index": g,
-                        },
+                        metadata=merged_metadata,
+                        rollout_id=res.rollout_id,
+                        rollout_group_id=rollout_group_id,
                     )
+                    
+                    # Phase 4: Link rollout to trajectory
+                    if rollout_states and g < len(rollout_states) and hasattr(self.data_inserter, 'link_rollout_to_trajectory'):
+                        try:
+                            await self.data_inserter.link_rollout_to_trajectory(
+                                rollout_states[g].id,
+                                trajectory_id
+                            )
+                            logger.debug(f"Linked rollout {rollout_states[g].id} to trajectory {trajectory_id}")
+                        except Exception as e:
+                            logger.warning(f"Failed to link rollout to trajectory: {e}")
+                    
                     if trajectory_id and res.session_id and res.sandbox_state and hasattr(self.data_inserter, "insert_sandbox_session"):
                         try:
                             await self.data_inserter.insert_sandbox_session(
                                 session_state=res.sandbox_state,
                                 environment=self.name,
                                 trajectory_id=trajectory_id,
+                                rollout_id=res.rollout_id,
+                                rollout_group_id=rollout_group_id,
                             )
                         except Exception:
                             pass
                     if self.config.dataset.output_sharegpt and hasattr(self.data_inserter, "insert_sharegpt_dataset"):
-                        conversations = [{"from": "system", "value": res.system_prompt}]
-                        for turn in res.turns:
+                        # Only insert ShareGPT for successful rollouts with final answers
+                        if res.success and res.final_answer:
+                            conversations = [{"from": "system", "value": res.system_prompt}]
                             role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
-                            conversations.append({
-                                "from": role_map.get(turn.role, "unknown"),
-                                "value": turn.content
-                            })
-                        try:
-                            await self.data_inserter.insert_sharegpt_dataset(
-                                task_id=task.id,
-                                conversations=conversations,
-                                metadata={
-                                    "env": self.name,
-                                    "success": res.success,
-                                    "final_answer": res.final_answer,
-                                    "num_code_blocks": res.num_code_blocks,
-                                    "trajectory_id": str(trajectory_id),
-                                    "num_rollouts": G,
-                                    "rollout_index": g,
-                                },
-                            )
-                        except Exception as e:
-                            logger.warning("Failed to persist ShareGPT for rollout %s task %s: %s", g, task.id, e)
+                            
+                            # Convert turns to ShareGPT format, filtering out correction prompts and their preceding bad responses
+                            prev_role = "system"
+                            skip_next_assistant = False
+                            
+                            for i, turn in enumerate(res.turns):
+                                sharegpt_role = role_map.get(turn.role, "unknown")
+                                
+                                # Check if this is a correction prompt
+                                if turn.role == "user" and "[System]" in turn.content:
+                                    # Skip this correction prompt
+                                    # Also mark to skip the next assistant response (which was the bad one before this)
+                                    # Actually, the bad assistant response is BEFORE this, so we need to remove it
+                                    if conversations and conversations[-1]["from"] == "gpt":
+                                        # Remove the previous assistant message that triggered the correction
+                                        removed = conversations.pop()
+                                        logger.debug(
+                                            f"Removed assistant message before correction prompt for task {task.id}"
+                                        )
+                                        # Update prev_role to the new last message
+                                        prev_role = conversations[-1]["from"] if conversations else "system"
+                                    # Skip adding this correction prompt
+                                    continue
+                                
+                                # Validate: consecutive messages from same role should not happen
+                                if sharegpt_role == prev_role:
+                                    logger.warning(
+                                        f"ShareGPT validation failed for task {task.id}: "
+                                        f"consecutive {sharegpt_role} messages detected. Skipping insertion."
+                                    )
+                                    break
+                                
+                                conversations.append({
+                                    "from": sharegpt_role,
+                                    "value": turn.content
+                                })
+                                prev_role = sharegpt_role
+                            else:
+                                # Additional validation: ensure conversation ends with gpt message containing <final_answer>
+                                if len(conversations) > 1:  # More than just system prompt
+                                    last_msg = conversations[-1]
+                                    if last_msg["from"] != "gpt":
+                                        logger.warning(
+                                            f"ShareGPT validation failed for task {task.id}: "
+                                            f"conversation ends with '{last_msg['from']}' instead of 'gpt'. Skipping insertion."
+                                        )
+                                    elif "<final_answer>" not in last_msg["value"]:
+                                        logger.warning(
+                                            f"ShareGPT validation failed for task {task.id}: "
+                                            f"last gpt message missing <final_answer> tag. Skipping insertion."
+                                        )
+                                    else:
+                                        # All validations passed - insert to ShareGPT
+                                        try:
+                                            await self.data_inserter.insert_sharegpt_dataset(
+                                                task_id=task.id,
+                                                conversations=conversations,
+                                                metadata={
+                                                    "env": self.name,
+                                                    "success": res.success,
+                                                    "final_answer": res.final_answer,
+                                                    "num_code_blocks": res.num_code_blocks,
+                                                    "trajectory_id": str(trajectory_id),
+                                                    "num_rollouts": G,
+                                                    "rollout_index": g,
+                                                },
+                                            )
+                                        except Exception as e:
+                                            logger.warning("Failed to persist ShareGPT for rollout %s task %s: %s", g, task.id, e)
                 except Exception as e:
                     logger.warning("Failed to persist rollout for task %s: %s", task.id, e)
+            
+            # Update rollout states with final rewards (answer evaluation already done above)
+            for g, res in enumerate(results):
+                if rollout_states and g < len(rollout_states):
+                    rollout_states[g].total_reward = res.total_reward
+                    if self.data_inserter and hasattr(self.data_inserter, 'update_rollout'):
+                        try:
+                            await self.data_inserter.update_rollout(rollout_states[g])
+                        except Exception as e:
+                            logger.warning(f"Failed to update rollout reward: {e}")
+            
+            # Phase 4: Update rollout group statistics after all rollouts complete
+            if rollout_group_id and rollout_states and hasattr(self.data_inserter, 'update_rollout_group_statistics'):
+                try:
+                    rewards = [state.total_reward for state in rollout_states]
+                    status_counts = {
+                        'completed': sum(1 for s in rollout_states if s.status == RolloutStatus.COMPLETED),
+                        'failed': sum(1 for s in rollout_states if s.status == RolloutStatus.FAILED),
+                        'error': sum(1 for s in rollout_states if s.status == RolloutStatus.ERROR),
+                        'timeout': sum(1 for s in rollout_states if s.status == RolloutStatus.TIMEOUT),
+                    }
+                    await self.data_inserter.update_rollout_group_statistics(
+                        rollout_group_id, rewards, status_counts
+                    )
+                    logger.info(f"Updated rollout group {rollout_group_id} statistics")
+                except Exception as e:
+                    logger.warning(f"Failed to update rollout group statistics: {e}")
 
-        # Select best by total_reward
-        best_g = max(range(G), key=lambda g: total_reward[g])
+        # Select best by total_reward (after rewards are computed)
+        best_g = max(range(G), key=lambda g: results[g].total_reward)
         best_result = results[best_g]
-        answer_correct = self.evaluate_answer(task, best_result)
-        self.compute_reward(best_result, answer_correct=answer_correct)
 
         if self.config.debug:
             if best_result.final_answer:
                 boxed = self._answer_parser.extract_from_result(best_result)
-                print_final_answer(best_result.final_answer, boxed, answer_correct)
-            print_task_result(best_result.success, len(best_result.turns), best_result.num_code_blocks, answer_correct)
+                print_final_answer(best_result.final_answer, boxed, best_result.answer_correct)
+            print_task_result(best_result.success, len(best_result.turns), best_result.num_code_blocks, best_result.answer_correct)
 
         return best_result
 
@@ -1122,12 +1393,17 @@ class Environment(BaseModel, ABC):
         async def persist_result(task: Task, result: TrajectoryResult):
             if not self.data_inserter:
                 return
+            
+            # Merge task metadata (includes expected_answer) with environment metadata
+            merged_metadata = {"environment": self.name, "model": self.config.main_model}
+            if task.metadata:
+                merged_metadata.update(task.metadata)
                 
             trajectory_id = await self.data_inserter.insert_trajectory(
                 result=result,
                 task_id=task.id,
                 env_name=self.name,
-                metadata={"environment": self.name, "model": self.config.main_model}
+                metadata=merged_metadata
             )
             
             # Record sandbox session if available
@@ -1141,26 +1417,58 @@ class Environment(BaseModel, ABC):
                 except Exception as e:
                     logging.getLogger("pythonformer.envs").error(f"Error recording sandbox session: {e}")
             
-            # Insert ShareGPT dataset if enabled
-            if self.config.dataset.output_sharegpt:
+            # Insert ShareGPT dataset if enabled (only for successful rollouts with final answers)
+            if self.config.dataset.output_sharegpt and result.success and result.final_answer:
                 conversations = [{"from": "system", "value": result.system_prompt}]
+                role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
+                
+                # Convert turns to ShareGPT format, filtering out correction prompts and their preceding bad responses
+                prev_role = "system"
+                valid_conversation = True
+                
                 for turn in result.turns:
-                    role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
+                    sharegpt_role = role_map.get(turn.role, "unknown")
+                    
+                    # Check if this is a correction prompt
+                    if turn.role == "user" and "[System]" in turn.content:
+                        # Remove the previous assistant message that triggered the correction
+                        if conversations and conversations[-1]["from"] == "gpt":
+                            removed = conversations.pop()
+                            logger.debug(
+                                f"Removed assistant message before correction prompt for task {task.id}"
+                            )
+                            # Update prev_role to the new last message
+                            prev_role = conversations[-1]["from"] if conversations else "system"
+                        # Skip adding this correction prompt
+                        continue
+                    
+                    # Validate: consecutive messages from same role should not happen
+                    if sharegpt_role == prev_role:
+                        logger.warning(
+                            f"ShareGPT validation failed for task {task.id}: "
+                            f"consecutive {sharegpt_role} messages detected. Skipping insertion."
+                        )
+                        valid_conversation = False
+                        break
+                    
                     conversations.append({
-                        "from": role_map.get(turn.role, "unknown"),
+                        "from": sharegpt_role,
                         "value": turn.content
                     })
+                    prev_role = sharegpt_role
                 
-                await self.data_inserter.insert_sharegpt_dataset(
-                    task_id=task.id,
-                    conversations=conversations,
-                    metadata={
-                        "env": self.name,
-                        "success": result.success,
-                        "final_answer": result.final_answer,
-                        "num_code_blocks": result.num_code_blocks
-                    }
-                )
+                # Only insert if validation passed and we have meaningful content
+                if valid_conversation and len(conversations) > 1:  # More than just system prompt
+                    await self.data_inserter.insert_sharegpt_dataset(
+                        task_id=task.id,
+                        conversations=conversations,
+                        metadata={
+                            "env": self.name,
+                            "success": result.success,
+                            "final_answer": result.final_answer,
+                            "num_code_blocks": result.num_code_blocks
+                        }
+                    )
 
         # Bulk persist results (skip when num_rollouts > 1: multi-rollout already persisted all G in _run_multi_rollout_task)
         if self.data_inserter and self.num_rollouts == 1:
@@ -1171,7 +1479,7 @@ class Environment(BaseModel, ABC):
             if persist_coros:
                 await asyncio.gather(*persist_coros)
 
-        return EnvironmentRunSummary(
+        summary = EnvironmentRunSummary(
             environment=self.name,
             total_tasks=len(tasks),
             successful=sum(1 for r in valid_results if r.success),
@@ -1180,6 +1488,27 @@ class Environment(BaseModel, ABC):
             stats=self.stats,
             results=valid_results,
         )
+        
+        # Auto-generate rollout tracking report if rollouts were used
+        if self.data_inserter and self.num_rollouts > 1:
+            try:
+                logger.info("Generating rollout tracking report...")
+                import subprocess
+                import sys
+                result = subprocess.run(
+                    [sys.executable, "scripts/generate_rollout_summary.py"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
+                if result.returncode == 0:
+                    print("\n" + result.stdout)
+                else:
+                    logger.warning(f"Rollout report generation failed: {result.stderr}")
+            except Exception as e:
+                logger.warning(f"Failed to generate rollout report: {e}")
+        
+        return summary
 
 
 def register_environment(

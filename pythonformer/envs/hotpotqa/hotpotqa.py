@@ -18,17 +18,19 @@ from ..config import (
     SubLLMSettings,
 )
 from ..environment import Environment, EnvironmentError, Task, register_environment
+from ..workspace_utils import format_workspace_context
 
 DOC_FILENAME_PREFIX = "doc"
 DOC_FILENAME_PATTERN = "{prefix}_{index:02d}_{slug}.txt"
-DOC_CHUNK_SIZE = 8_000
+# Larger chunks for efficiency (REPL can handle up to ~1MB per request)
+DOC_CHUNK_SIZE = 100_000
 
 INSTRUCTIONS = (
     "<instructions>\n"
     "HotpotQA multi-hop strategy:\n"
-    "1. Documents are saved individually using doc_XX_Title.txt naming.\n"
-    "2. Start every task by calling list_files(\"doc_*.txt\") to inspect what is available.\n"
-    "3. Use read_file or search_files to pull in only the relevant passages.\n"
+    "1. Multiple documents are saved in your workspace with doc_XX_Title.txt naming.\n"
+    "2. Each document is provided in a <file> tag showing filename, size, and title.\n"
+    "3. Use read_file('filename.txt') to load specific documents.\n"
     "4. Combine evidence across documents with Python before finalizing your answer.\n"
     "5. Use sub_agent(...) when you need semantic extraction (names, dates, relations).\n"
     "</instructions>"
@@ -189,13 +191,22 @@ class HotpotQAEnv(Environment):
         if not documents:
             return task.prompt
 
-        doc_lines = "\n".join(
-            f"- {doc['filename']} ({len(doc['content'])} chars)" for doc in documents
-        )
-        return (
-            f"{task.prompt}\n\n"
-            "The following documents have been saved in your workspace (use list_files('doc_*.txt')):\n"
-            f"{doc_lines}"
+        files = [
+            {
+                "filename": doc["filename"],
+                "content_length": len(doc["content"]),
+                "title": doc.get("title", doc["filename"]),
+            }
+            for doc in documents
+        ]
+        
+        instructions = self.get_environment_instructions(task)
+        
+        return format_workspace_context(
+            prompt=task.prompt,
+            files=files,
+            file_type="txt",
+            instructions=instructions if instructions else None,
         )
 
     def enable_bash_for_task(self, task: Task) -> bool:  # type: ignore[override]
