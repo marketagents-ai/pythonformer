@@ -1067,8 +1067,20 @@ class Environment(BaseModel, ABC):
                             pass
                     if self.config.dataset.output_sharegpt and hasattr(self.data_inserter, "insert_sharegpt_dataset"):
                         # Only insert ShareGPT for successful rollouts with correct answers
-                        # Skip if answer is incorrect (answer_correct=False)
-                        if res.success and res.final_answer and res.answer_correct is not False:
+                        # For tasks with expected answers: skip if answer_correct=False
+                        # For tasks without expected answers (e.g., SWE): use reward threshold
+                        should_export = False
+                        if res.success and res.final_answer:
+                            expected_answer = self.get_expected_answer(task)
+                            if expected_answer is not None:
+                                # Task has expected answer - check correctness
+                                should_export = res.answer_correct is not False
+                            else:
+                                # Task has no expected answer (e.g., SWE) - use reward threshold
+                                # Export if total_reward > 0.5 (indicates good quality trajectory)
+                                should_export = res.total_reward > 0.5
+                        
+                        if should_export:
                             conversations = [{"from": "system", "value": res.system_prompt}]
                             role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
                             
@@ -1391,7 +1403,8 @@ class Environment(BaseModel, ABC):
             )
         session_ids: List[str] = []
         try:
-            for _ in range(num_sessions):
+            # Create sessions with small delay to avoid overwhelming server
+            for i in range(num_sessions):
                 sid = await self.services.sandbox.create_session(
                     context=context,
                     max_output_chars=self.config.repl.max_output_chars,
@@ -1399,6 +1412,9 @@ class Environment(BaseModel, ABC):
                     enable_bash=enable_bash,
                 )
                 session_ids.append(sid)
+                # Small delay every 10 sessions to avoid rate limiting
+                if (i + 1) % 10 == 0 and i + 1 < num_sessions:
+                    await asyncio.sleep(0.1)
             yield [SandboxSession(self.services.sandbox, sid) for sid in session_ids]
         finally:
             for sid in session_ids:
@@ -1472,8 +1488,20 @@ class Environment(BaseModel, ABC):
                     logging.getLogger("pythonformer.envs").error(f"Error recording sandbox session: {e}")
             
             # Insert ShareGPT dataset if enabled (only for successful rollouts with correct answers)
-            # Skip if answer is incorrect (answer_correct=False)
-            if self.config.dataset.output_sharegpt and result.success and result.final_answer and result.answer_correct is not False:
+            # For tasks with expected answers: skip if answer_correct=False
+            # For tasks without expected answers (e.g., SWE): use reward threshold
+            should_export_sharegpt = False
+            if self.config.dataset.output_sharegpt and result.success and result.final_answer:
+                expected_answer = self.get_expected_answer(task)
+                if expected_answer is not None:
+                    # Task has expected answer - check correctness
+                    should_export_sharegpt = result.answer_correct is not False
+                else:
+                    # Task has no expected answer (e.g., SWE) - use reward threshold
+                    # Export if total_reward > 0.5 (indicates good quality trajectory)
+                    should_export_sharegpt = result.total_reward > 0.5
+            
+            if should_export_sharegpt:
                 conversations = [{"from": "system", "value": result.system_prompt}]
                 role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
                 

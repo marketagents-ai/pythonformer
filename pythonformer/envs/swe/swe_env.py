@@ -155,7 +155,7 @@ ENV_INSTRUCTIONS = (
 
 DEFAULT_SWE_CONFIG = EnvConfig(
     name="swe",
-    main_model="Hermes-4-70B",
+    main_model="Hermes-4-405B",
     main_client=LLMClientType.LITELLM,
     main_temperature=0.7,
     main_max_tokens=8192,
@@ -164,7 +164,7 @@ DEFAULT_SWE_CONFIG = EnvConfig(
         max_output_chars=16384,
         max_output_lines=1000,
         timeout_seconds=300,
-        max_turns=50,  # SWE tasks often need more iterations
+        max_turns=20,  # SWE tasks often need more iterations
     ),
     sub_llm=SubLLMSettings(
         model="Hermes-4-70B",

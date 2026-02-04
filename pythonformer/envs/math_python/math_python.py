@@ -21,7 +21,7 @@ ENV_INSTRUCTIONS = (
 
 DEFAULT_MATH_CONFIG = EnvConfig(
     name="math-python",
-    main_model="Hermes-4-70B",
+    main_model="Hermes-4-405B",
     main_client=LLMClientType.LITELLM,
     main_temperature=0.7,
     main_max_tokens=4096,
@@ -45,7 +45,7 @@ DEFAULT_MATH_CONFIG = EnvConfig(
         environment=EnvironmentType.MATH_PYTHON,
         dataset_name="nvidia/Nemotron-Math-v2",
         dataset_config=None,
-        dataset_split="medium",
+        dataset_split="low",  # Easiest split
         field_mapping={
             "id": "uuid",
             "prompt": "problem",
@@ -85,6 +85,11 @@ class MathPythonEnv(Environment):
             config = EnvConfig(**config)
 
         data["config"] = config
+        
+        # Use MathematicalVerifier for math tasks to handle LaTeX and mathematical equivalence
+        from pythonformer.core.models.parsers import MathematicalVerifier
+        data["answer_verifier"] = MathematicalVerifier(tolerance=1e-6)
+        
         super().__init__(**data)
 
     # ------------------------------------------------------------------

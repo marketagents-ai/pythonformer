@@ -106,25 +106,41 @@ class MathematicalVerifier(AnswerVerifier):
         """Try to parse text as a mathematical expression using sympy."""
         try:
             import sympy as sp
+            import re
             
-            # Clean up common LaTeX commands
+            # Clean up common LaTeX commands and delimiters
             cleaned = text.strip()
-            cleaned = cleaned.replace(r'\dfrac', r'\frac')
-            cleaned = cleaned.replace(r'\tfrac', r'\frac')
+            
+            # Remove inline math delimiters
+            cleaned = cleaned.replace(r'\(', '').replace(r'\)', '')
+            cleaned = cleaned.replace(r'\[', '').replace(r'\]', '')
+            
+            # Remove spacing commands
             cleaned = cleaned.replace(r'\,', '')
             cleaned = cleaned.replace(r'\:', '')
             cleaned = cleaned.replace(r'\;', '')
             cleaned = cleaned.replace(r'\!', '')
+            cleaned = cleaned.replace(r'\quad', '')
+            cleaned = cleaned.replace(r'\qquad', '')
+            
+            # Remove formatting commands
             cleaned = cleaned.replace(r'\left', '')
             cleaned = cleaned.replace(r'\right', '')
+            cleaned = cleaned.replace(r'\big', '')
+            cleaned = cleaned.replace(r'\Big', '')
             
-            # Try parsing as LaTeX first
+            # Convert LaTeX fractions to Python fractions
+            # \dfrac{a}{b} or \frac{a}{b} -> a/b
+            frac_pattern = r'\\[dt]?frac\{([^}]+)\}\{([^}]+)\}'
+            cleaned = re.sub(frac_pattern, r'(\1)/(\2)', cleaned)
+            
+            # Try parsing with sympy
             try:
                 return sp.sympify(cleaned, evaluate=True)
             except:
                 pass
             
-            # Try parsing as plain expression
+            # Try parsing original text
             try:
                 return sp.sympify(text.strip(), evaluate=True)
             except:
@@ -132,7 +148,7 @@ class MathematicalVerifier(AnswerVerifier):
             
             # Try evaluating as Python expression
             try:
-                result = eval(text.strip(), {"__builtins__": {}}, {})
+                result = eval(cleaned, {"__builtins__": {}}, {})
                 return sp.sympify(result)
             except:
                 pass

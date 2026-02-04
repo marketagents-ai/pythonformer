@@ -61,6 +61,11 @@ class REPLSandbox(SandboxService):
         default="http://localhost:5003",
         description="URL of the REPL server"
     )
+    
+    timeout_seconds: int = Field(
+        default=120,
+        description="Timeout in seconds for code execution"
+    )
 
     # Private state
     _client: Optional[REPLClient] = PrivateAttr(default=None)
@@ -70,6 +75,7 @@ class REPLSandbox(SandboxService):
 
         Args:
             server_url: URL of the REPL server (for backward compatibility)
+            timeout_seconds: Timeout in seconds for code execution
             config: SandboxConfig instance (preferred)
         """
         # Handle backward compatibility - server_url takes precedence
@@ -80,22 +86,13 @@ class REPLSandbox(SandboxService):
         
         super().__init__(**data)
         
-        # Get timeout from config, default to 120 seconds
-        timeout_seconds = 120
-        if self.config and self.config.session:
-            timeout_seconds = self.config.session.timeout_seconds
-        
-        self._client = REPLClient(self.server_url, timeout_seconds=timeout_seconds)
+        self._client = REPLClient(self.server_url, timeout_seconds=self.timeout_seconds)
 
     @property
     def client(self) -> REPLClient:
         """Get the underlying REPL client."""
         if self._client is None:
-            # Get timeout from config, default to 120 seconds
-            timeout_seconds = 120
-            if self.config and self.config.session:
-                timeout_seconds = self.config.session.timeout_seconds
-            self._client = REPLClient(self.server_url, timeout_seconds=timeout_seconds)
+            self._client = REPLClient(self.server_url, timeout_seconds=self.timeout_seconds)
         return self._client
 
     # ========================================================================

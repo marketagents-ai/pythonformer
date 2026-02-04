@@ -187,7 +187,9 @@ def main():
                     raise
 
         # Async sandbox required: one REPL sandbox shared across tasks (sessions created per task/rollout).
-        sandbox = REPLSandbox(server_url=config.repl.server_url)
+        # Pass timeout from config
+        timeout_seconds = config.repl.timeout_seconds if hasattr(config.repl, 'timeout_seconds') else 120
+        sandbox = REPLSandbox(server_url=config.repl.server_url, timeout_seconds=timeout_seconds)
         services = ServiceContainer(sandbox=sandbox)
 
         # max_parallel_rollouts = max concurrent tasks (semaphore). num_rollouts = rollouts per task (G sessions per task; no separate worker pool).
