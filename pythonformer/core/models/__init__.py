@@ -33,6 +33,9 @@ from pythonformer.core.models.trajectory import (
     TurnDB,
     RolloutStatus,
     RolloutState,
+    RolloutGroup,
+    RolloutGroupDB,
+    RolloutStateDB,
 )
 
 # Environment models
@@ -87,6 +90,9 @@ __all__ = [
     "TrajectoryMetrics",
     "RolloutStatus",
     "RolloutState",
+    "RolloutGroup",
+    "RolloutGroupDB",
+    "RolloutStateDB",
     # Environment
     "TaskMetadata",
     "TestResult",

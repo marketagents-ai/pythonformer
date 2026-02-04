@@ -271,11 +271,37 @@ class TrajectoryResult(Entity):
     # Sandbox tracking
     session_id: Optional[str] = Field(default=None, description="ID of the sandbox session used")
     sandbox_state: Optional[Any] = Field(default=None, description="Final state of the sandbox session")
+    
+    # Rollout tracking (NEW for GRPO)
+    rollout_id: Optional[UUID] = Field(default=None, description="Parent rollout ID")
+    rollout_group_id: Optional[UUID] = Field(default=None, description="Parent rollout group ID")
+    rollout_index: Optional[int] = Field(default=None, description="Index in rollout batch (0 to G-1)")
+    
+    # Evaluation metrics (NEW)
+    answer_correct: Optional[bool] = Field(default=None, description="Whether answer was correct")
+    reward_function: Optional[str] = Field(default=None, description="Reward function used")
+    efficiency_score: Optional[float] = Field(default=None, description="Efficiency metric (0-1)")
+    quality_score: Optional[float] = Field(default=None, description="Quality metric (0-1)")
 
 
 class TrajectoryResultDB(DBEntity, table=True):
     """Database model for TrajectoryResult."""
     __tablename__ = "trajectories"
+    
+    # Rollout references (NEW)
+    rollout_id: Optional[UUID] = SQLField(
+        default=None,
+        foreign_key="rollouts.id",
+        index=True,
+        description="Parent rollout ID"
+    )
+    rollout_group_id: Optional[UUID] = SQLField(
+        default=None,
+        foreign_key="rollout_groups.id",
+        index=True,
+        description="Parent rollout group ID"
+    )
+    rollout_index: Optional[int] = SQLField(default=None, description="Index in rollout batch")
     
     # Task reference
     task_id: Optional[str] = SQLField(default=None, index=True, description="Associated task ID")
@@ -284,13 +310,24 @@ class TrajectoryResultDB(DBEntity, table=True):
     # Core fields
     success: bool = SQLField(..., description="Whether trajectory completed successfully")
     final_answer: str = SQLField(default="", description="Extracted final answer")
+    answer_correct: Optional[bool] = SQLField(
+        default=None,
+        index=True,
+        description="Whether answer was correct"
+    )
+    
     num_code_blocks: int = SQLField(default=0, description="Number of code blocks executed")
     system_prompt: str = SQLField(default="", description="System prompt used")
     num_errors: int = SQLField(default=0, description="Count of execution errors")
     
     # Reward fields
-    total_reward: float = SQLField(default=0.0, description="Cumulative reward")
+    total_reward: float = SQLField(default=0.0, index=True, description="Cumulative reward")
     step_rewards_json: str = SQLField(default="[]", description="JSON-encoded per-step rewards")
+    reward_function: Optional[str] = SQLField(default=None, description="Reward function used")
+    
+    # Quality metrics (NEW)
+    efficiency_score: Optional[float] = SQLField(default=None, description="Efficiency metric")
+    quality_score: Optional[float] = SQLField(default=None, description="Quality metric")
     
     # Model tracking
     model_name: Optional[str] = SQLField(default=None, index=True, description="LLM model used")
@@ -464,6 +501,182 @@ class TrajectoryMetrics(Entity):
     success: bool = Field(..., description="Whether trajectory completed")
 
 
+# =============================================================================
+# Rollout Group Models (for GRPO training)
+# =============================================================================
+
+class RolloutGroup(Entity):
+    """Group of parallel rollouts for the same task (for GRPO training).
+    
+    Tracks aggregate statistics across all G rollouts to enable:
+    - Best-of-N selection by reward
+    - Reward distribution analysis for advantage estimation
+    - Comparative learning within batch
+    - Quality filtering based on termination patterns
+    
+    Example:
+        ```python
+        group = RolloutGroup(
+            task_id="math_problem_123",
+            environment="math_reasoning",
+            num_rollouts=8
+        )
+        
+        # After all rollouts complete
+        group.num_completed = 6
+        group.num_failed = 2
+        group.best_reward = 0.95
+        group.reward_mean = 0.72
+        group.reward_std = 0.18
+        ```
+    """
+    task_id: str = Field(..., description="Task ID from dataset")
+    environment: str = Field(..., description="Environment name")
+    num_rollouts: int = Field(..., description="Number of parallel rollouts (G)")
+    
+    # Aggregate statistics
+    num_completed: int = Field(default=0, description="Rollouts that completed successfully")
+    num_failed: int = Field(default=0, description="Rollouts terminated by policy")
+    num_error: int = Field(default=0, description="Rollouts with errors")
+    num_timeout: int = Field(default=0, description="Rollouts that timed out")
+    
+    # Best rollout tracking
+    best_rollout_id: Optional[UUID] = Field(
+        default=None,
+        description="ID of best rollout by reward"
+    )
+    best_reward: float = Field(default=0.0, description="Highest reward in group")
+    
+    # Reward distribution (for GRPO advantage estimation)
+    reward_mean: float = Field(default=0.0, description="Mean reward across rollouts")
+    reward_std: float = Field(default=0.0, description="Std dev of rewards")
+    reward_min: float = Field(default=0.0, description="Minimum reward")
+    
+    # Configuration
+    config: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Rollout config (termination policy, reward function, etc.)"
+    )
+    
+    completed_at: Optional[datetime] = Field(
+        default=None,
+        description="When all rollouts finished"
+    )
+    
+    def update_statistics(self, rollout_rewards: List[float]) -> None:
+        """Update reward distribution statistics from rollout rewards.
+        
+        Args:
+            rollout_rewards: List of total_reward values from all rollouts
+        """
+        if not rollout_rewards:
+            return
+        
+        import statistics
+        self.reward_mean = statistics.mean(rollout_rewards)
+        self.reward_std = statistics.stdev(rollout_rewards) if len(rollout_rewards) > 1 else 0.0
+        self.reward_min = min(rollout_rewards)
+        self.best_reward = max(rollout_rewards)
+
+
+class RolloutGroupDB(DBEntity, table=True):
+    """Database model for RolloutGroup."""
+    __tablename__ = "rollout_groups"
+    
+    task_id: str = SQLField(..., index=True, description="Task ID from dataset")
+    environment: str = SQLField(..., index=True, description="Environment name")
+    num_rollouts: int = SQLField(..., description="Number of parallel rollouts")
+    num_completed: int = SQLField(default=0, description="Completed rollouts")
+    num_failed: int = SQLField(default=0, description="Failed rollouts")
+    num_error: int = SQLField(default=0, description="Error rollouts")
+    num_timeout: int = SQLField(default=0, description="Timeout rollouts")
+    best_rollout_id: Optional[UUID] = SQLField(default=None, description="Best rollout ID")
+    best_reward: float = SQLField(default=0.0, description="Best reward")
+    reward_mean: float = SQLField(default=0.0, description="Mean reward")
+    reward_std: float = SQLField(default=0.0, description="Reward std dev")
+    reward_min: float = SQLField(default=0.0, description="Min reward")
+    config_json: str = SQLField(default="{}", description="JSON config")
+    completed_at: Optional[datetime] = SQLField(default=None, description="Completion time")
+    
+    @property
+    def config(self) -> Dict[str, Any]:
+        """Deserialize config from JSON."""
+        return json.loads(self.config_json) if self.config_json else {}
+    
+    @config.setter
+    def config(self, value: Dict[str, Any]) -> None:
+        """Serialize config to JSON."""
+        self.config_json = json.dumps(value)
+
+
+class RolloutStateDB(DBEntity, table=True):
+    """Database model for RolloutState.
+    
+    Persists the runtime state of individual rollouts for analysis and debugging.
+    """
+    __tablename__ = "rollouts"
+    
+    rollout_group_id: UUID = SQLField(
+        ...,
+        foreign_key="rollout_groups.id",
+        index=True,
+        description="Parent rollout group"
+    )
+    trajectory_id: Optional[UUID] = SQLField(
+        default=None,
+        foreign_key="trajectories.id",
+        index=True,
+        description="Associated trajectory"
+    )
+    rollout_index: int = SQLField(..., index=True, description="Index in batch (0 to G-1)")
+    
+    # Status
+    status: str = SQLField(..., index=True, description="RolloutStatus enum value")
+    termination_reason: Optional[str] = SQLField(default=None, description="Termination reason")
+    
+    # Execution metrics
+    num_turns: int = SQLField(default=0, description="Turns completed")
+    num_code_blocks: int = SQLField(default=0, description="Code blocks executed")
+    num_errors: int = SQLField(default=0, description="Total errors")
+    consecutive_errors: int = SQLField(default=0, description="Consecutive errors")
+    
+    # Format violations
+    num_format_violations: int = SQLField(default=0, description="Format violations")
+    consecutive_format_violations: int = SQLField(
+        default=0,
+        description="Consecutive format violations"
+    )
+    last_format_violation_type: Optional[str] = SQLField(
+        default=None,
+        description="Last violation type"
+    )
+    format_violation_history_json: str = SQLField(
+        default="[]",
+        description="JSON violation history"
+    )
+    
+    # Rewards
+    total_reward: float = SQLField(default=0.0, index=True, description="Total reward")
+    
+    # Timing
+    started_at: datetime = SQLField(..., description="Start time")
+    completed_at: Optional[datetime] = SQLField(default=None, description="Completion time")
+    duration_ms: Optional[float] = SQLField(default=None, description="Duration in ms")
+    
+    # Sandbox
+    session_id: Optional[str] = SQLField(default=None, description="Sandbox session ID")
+    
+    @property
+    def format_violation_history(self) -> List[str]:
+        """Deserialize format violation history from JSON."""
+        return json.loads(self.format_violation_history_json) if self.format_violation_history_json else []
+    
+    @format_violation_history.setter
+    def format_violation_history(self, value: List[str]) -> None:
+        """Serialize format violation history to JSON."""
+        self.format_violation_history_json = json.dumps(value)
+
+
 __all__ = [
     "Turn",
     "TurnDB",
@@ -473,4 +686,7 @@ __all__ = [
     "TrajectoryMetrics",
     "RolloutStatus",
     "RolloutState",
+    "RolloutGroup",
+    "RolloutGroupDB",
+    "RolloutStateDB",
 ]
