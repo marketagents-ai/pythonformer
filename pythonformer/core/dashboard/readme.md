@@ -1,182 +1,384 @@
-# SQL Dashboard for LLM Agent Frameworks
+# Pythonformer Dashboard
 
-A web-based SQL dashboard specifically designed for visualizing and exploring PostgreSQL database data, with enhanced features for LLM agent frameworks and JSON handling capabilities.
+A web-based dashboard for monitoring and analyzing Pythonformer RL training data generation. Provides real-time visualization of trajectories, rollouts, and training data quality with specialized features for LLM agent conversations.
+
+## Overview
+
+The dashboard connects to the Pythonformer PostgreSQL database to provide insights into:
+- **Trajectories**: Full conversation histories with code execution
+- **Rollouts**: Parallel solution attempts with reward tracking
+- **ShareGPT Datasets**: Validated training data ready for export
+- **Executions**: Individual code block runs with outputs
+- **Requests**: LLM API calls with token usage
 
 ## Key Features
 
-### Data Visualization
-- Dual view modes: TABLE and CHART visualization
-- Dynamic chart type selection based on data characteristics
-- Interactive Plotly.js charts with advanced features:
-  - Automatic chart type detection (scatter, bar, time series)
-  - Smart data distribution analysis
-  - Responsive design with hover tooltips
-  - Export capabilities
-- Pagination with configurable page sizes
-- Column sorting capabilities
-- Markdown export functionality
+### LLM-Specific Visualizations
 
-### JSON Handling
-- Smart JSON column detection and processing
-- Nested JSON path querying
-- Pretty JSON formatting in table view
-- Dynamic JSON schema detection
+**Conversational View:**
+- Bubble chat interface with role-based styling
+- Roles: System (crimson), User/Human (green), Assistant/GPT (blue), Tool (gray)
+- XML tag highlighting for `<python>`, `<bash>`, `<think>`, `<final_answer>`
+- Collapsible view with message count preview
+- Inline expansion for quick inspection
 
-### Search & Filter
-- Full-text search across all columns
-- Type-aware searching (handles dates, numbers, text)
-- JSON content searching
-- Real-time search with debouncing
+**JSON View:**
+- Syntax-highlighted JSON with proper formatting
+- Nested structure visualization
+- XML tag preservation in JSON strings
+- Expandable/collapsible sections
 
-### Specialized LLM Features
-- **XML Tag Highlighting**: Visual distinction for special tags (`<python>`, `<repl>`, `<think>`, `<final_answer>`).
-- **Smart Modal Views**:
-  - **Conversational View**: Bubble chat interface with role-based styling (User, Assistant, Tool).
-  - **JSON View**: Syntax-highlighted JSON with support for nested XML tag highlighting.
-  - **Text View**: Raw text fall-back.
-- **Robust Data Handling**: Correctly escapes HTML content to preserve custom XML tags in all views.
-- **UI Refinements**: 
-  - UUID truncation for cleaner tables.
-  - Zebra striping for readability.
-  - Inline row expansion.
+**Text View:**
+- Raw text fallback for non-JSON content
+- Preserves formatting and whitespace
+- HTML escaping for safety
 
-### Database Integration
-- PostgreSQL integration with JSON/JSONB support
-- Dynamic table and column detection
-- Efficient pagination with large datasets
+### Data Exploration
+
+**Table Browser:**
+- View all database tables (trajectories, rollouts, sharegpt_datasets, etc.)
+- Automatic column detection including JSON fields
+- Pagination with configurable page sizes (10-1000 rows)
+- Column sorting and filtering
+- UUID truncation for cleaner display
+
+**JSON Path Querying:**
+- Query nested JSON fields directly: `metadata_json.task_id`
+- Array indexing: `conversations_json[0].value`
+- Automatic type detection (text, numeric, timestamp, boolean)
+- Dynamic schema inference from sample data
+
+**Full-Text Search:**
+- Search across all columns in a table
+- Type-aware searching (dates, numbers, text, JSON)
+- Case-insensitive matching
+- Pagination of search results
+
+### Chart Visualization
+
+**Interactive Plotly Charts:**
+- Scatter plots for numerical data
+- Bar charts for categorical data
+- Time series for temporal data
+- Automatic chart type selection
+- Hover tooltips with details
+- Export to PNG
+
+**Smart Data Analysis:**
 - Automatic data type detection
-- Connection pooling
-- Error handling and recovery
+- Distribution pattern analysis
+- Relationship visualization
+- Responsive design
+
+## Quick Start
+
+### Starting the Dashboard
+
+**From project root:**
+```bash
+# Start dashboard on port 8000
+python -m pythonformer.core.dashboard.app
+
+# Or with uvicorn directly
+uvicorn pythonformer.core.dashboard.app:app --host 0.0.0.0 --port 8000
+```
+
+**Access at:** `http://localhost:8000`
+
+### Configuration
+
+The dashboard reads database credentials from environment variables:
+
+```bash
+# .env file
+DB_NAME=pythonformer
+DB_USER=postgres
+DB_PASSWORD=your_password
+DB_HOST=localhost
+DB_PORT=5432
+
+# Optional: Flatten nested JSON in responses
+DASHBOARD_FLATTEN_JSON=false
+```
+
+## Common Use Cases
+
+### Monitoring Training Runs
+
+**View recent trajectories:**
+1. Select `trajectories` table
+2. Sort by `created_at` descending
+3. Click conversation to see full chat history
+4. Check `success` and `final_answer` fields
+
+**Analyze rollout performance:**
+1. Select `rollout_groups` table
+2. View `mean_reward`, `best_reward`, `num_rollouts`
+3. Join with `rollouts` to see individual attempts
+4. Filter by `task_id` to compare rollouts for same task
+
+**Inspect ShareGPT quality:**
+1. Select `sharegpt_datasets` table
+2. View `conversations_json` in conversational mode
+3. Check for proper format (no consecutive same-role messages)
+4. Verify `<final_answer>` tags present
+
+### Debugging Failed Rollouts
+
+**Find failed trajectories:**
+```sql
+-- Use search feature
+Table: trajectories
+Search: "Error during rollout"
+```
+
+**Check termination reasons:**
+1. Select `rollouts` table
+2. Filter by `status = 'failed'`
+3. View `termination_reason` field
+4. Analyze patterns (max_turns, format_violations, etc.)
+
+**Inspect execution errors:**
+1. Select `executions` table
+2. Filter by `success = false`
+3. View `error` field for stack traces
+4. Check `code` field to see what failed
+
+### Analyzing Model Behavior
+
+**View code execution patterns:**
+1. Select `executions` table
+2. Group by `language` (python vs bash)
+3. Analyze `execution_time_ms` distribution
+4. Check `output` for common patterns
+
+**Track token usage:**
+1. Select `requests` table
+2. View `prompt_tokens`, `completion_tokens`, `total_tokens`
+3. Calculate costs based on model pricing
+4. Identify expensive queries
+
+**Compare model responses:**
+1. Select `trajectories` table
+2. Filter by same `task_id`
+3. View different rollout attempts
+4. Compare approaches and success rates
+
+## Database Schema
+
+### Core Tables
+
+**trajectories:**
+- `id`: UUID primary key
+- `task_id`: Task identifier
+- `turns_json`: Full conversation history
+- `success`: Boolean completion status
+- `final_answer`: Extracted answer text
+- `metadata_json`: Task metadata
+- `created_at`: Timestamp
+
+**rollout_groups:**
+- `id`: UUID primary key
+- `task_id`: Task identifier
+- `num_rollouts`: Number of parallel attempts
+- `mean_reward`: Average reward across rollouts
+- `best_reward`: Best rollout reward
+- `std_reward`: Standard deviation
+- `created_at`: Timestamp
+
+**rollouts:**
+- `id`: UUID primary key
+- `group_id`: Foreign key to rollout_groups
+- `rollout_index`: Index within group (0 to N-1)
+- `trajectory_id`: Foreign key to trajectories
+- `reward`: Rollout reward
+- `status`: completed/failed/error/timeout
+- `termination_reason`: Why rollout ended
+- `answer_correctness`: correct/incorrect/unknown
+
+**sharegpt_datasets:**
+- `id`: UUID primary key
+- `trajectory_id`: Foreign key to trajectories
+- `conversations_json`: ShareGPT format conversation
+- `metadata_json`: Task and model metadata
+- `created_at`: Timestamp
+
+**executions:**
+- `id`: UUID primary key
+- `turn_id`: Foreign key to turn
+- `code`: Code that was executed
+- `language`: python/bash
+- `output`: Execution output
+- `error`: Error message if failed
+- `success`: Boolean
+- `execution_time_ms`: Duration
+
+**requests:**
+- `id`: UUID primary key
+- `prompt_tokens`: Input tokens
+- `completion_tokens`: Output tokens
+- `total_tokens`: Sum
+- `model`: Model name
+- `created_at`: Timestamp
+
+## API Reference
+
+### Endpoints
+
+**GET /api/get-tables**
+- Returns: List of non-empty tables
+- Example: `["trajectories", "rollouts", "sharegpt_datasets"]`
+
+**GET /api/column-names?table_name={table}**
+- Returns: Column metadata including JSON paths
+- Example: `[{"name": "id", "type": "uuid"}, {"name": "metadata_json.task_id", "type": "text"}]`
+
+**GET /api/metrics-data**
+- Parameters:
+  - `table_name`: Table to query
+  - `full_table`: Boolean (true for all columns)
+  - `x_column`, `y_column`: For charts
+  - `page`, `page_size`: Pagination
+- Returns: Paginated data with total count
+
+**GET /api/search**
+- Parameters:
+  - `table_name`: Table to search
+  - `search_term`: Query string
+  - `columns`: Optional column list
+  - `page`, `page_size`: Pagination
+- Returns: Matching rows with total count
+
+### JSON Path Syntax
+
+**Simple field:**
+```
+metadata_json.task_id
+```
+
+**Nested field:**
+```
+metadata_json.extra.repo
+```
+
+**Array element:**
+```
+conversations_json[0].value
+```
+
+**Nested array:**
+```
+turns_json[0].executions[0].output
+```
 
 ## Tech Stack
 
-### Backend
-- FastAPI (Python)
+**Backend:**
+- FastAPI for REST API
 - Psycopg2 for PostgreSQL connectivity
-- SQLAlchemy ORM (optional)
 - Python-dotenv for configuration
-- Pydantic for data validation
+- Direct SQL queries (no ORM) for performance
 
-### Frontend
-- Modern HTML5/CSS3
-- Vanilla JavaScript (no framework dependencies)
-- Plotly.js for advanced visualizations
-- Support for custom styling
+**Frontend:**
+- Vanilla JavaScript (no framework)
+- Plotly.js for charts
+- Modern CSS with flexbox/grid
+- Responsive design
 
-### Database
-- PostgreSQL with JSON/JSONB support
-- Efficient query optimization
-- Connection pooling
+**Database:**
+- PostgreSQL 13+
+- JSON/JSONB support
+- Efficient indexing on common queries
 
-## Installation & Setup
+## Performance
 
-1. Clone the repository:
-   ```bash
-   git clone [repository-url]
-   cd sql-dashboard
-   ```
+**Optimizations:**
+- Pagination for large result sets
+- JSON path queries use PostgreSQL operators (`->`, `->>`)
+- Column type caching
+- Debounced search (300ms)
+- Lazy loading of conversation views
 
-2. Install Python dependencies:
-   ```bash
-   pip install fastapi uvicorn psycopg2-binary python-dotenv plotly
-   ```
+**Limits:**
+- Max page size: 1000 rows
+- Search timeout: 30 seconds
+- JSON sample size: 100 rows for schema detection
 
-3. Configure your PostgreSQL database connection in `.env`:
-   ```env
-   DB_NAME=your_database
-   DB_USER=your_username
-   DB_PASSWORD=your_password
-   DB_HOST=your_host
-   DB_PORT=5432
-   ```
+## Security
 
-4. Launch the application:
-   ```bash
-   python sqlDASHBOARD.py [--flatten-json]
-   ```
+**SQL Injection Prevention:**
+- All queries use parameterized statements
+- `psycopg2.sql` module for safe identifier composition
+- No string concatenation for SQL
 
-5. Access the dashboard at `http://localhost:8001`
-
-## API Endpoints
-
-### Core Endpoints
-- `GET /api/get-tables`: List all available database tables
-- `GET /api/column-names`: Get column information for a specific table
-- `GET /api/metrics-data`: Fetch paginated data with support for JSON columns
-- `GET /api/search`: Perform full-text search across tables
-
-### Request Parameters
-- `table_name`: Target table name
-- `x_column`, `y_column`: Chart axis specifications
-- `page`, `page_size`: Pagination controls
-- `search_term`: Search query string
-- `full_table`: Boolean for complete table data
-
-## Advanced Features
-
-### JSON Path Querying
-The dashboard supports complex JSON path queries:
-```python
-data.nested.field[0].value
-```
-
-### Dynamic Chart Selection
-The system automatically selects the most appropriate chart type based on:
-- Data type analysis (categorical, numerical, temporal)
-- Distribution patterns
-- Data density
-- Column relationships
-
-### Data Export Options
-- Markdown table format
-- JSON data export
-- Chart image export (PNG)
-
-## Security Considerations
-
-- SQL injection prevention through parameterized queries
-- Environmental variable protection
-- Sanitized JSON handling
+**Data Sanitization:**
+- HTML escaping in frontend
+- JSON validation before parsing
 - Error message sanitization
-- Rate limiting capabilities
 
-## Extending the Dashboard
+**Access Control:**
+- Dashboard assumes trusted network
+- No authentication (add reverse proxy for production)
+- Read-only database user recommended
 
-### Adding Custom Chart Types
-```javascript
-function initChart(data, xColumn, yColumn) {
-    // Configure new chart type
-    const customTrace = {
-        x: xData,
-        y: yData,
-        type: 'custom-chart',
-        mode: 'custom-mode',
-        // Additional configuration
-    };
-}
+## Troubleshooting
+
+**Dashboard won't start:**
+```bash
+# Check database connection
+psql -h localhost -U postgres -d pythonformer
+
+# Verify environment variables
+echo $DB_NAME $DB_USER $DB_HOST $DB_PORT
+
+# Check port availability
+lsof -i :8000
 ```
 
-### Custom JSON Processing
-```python
-def process_json_data(value, flatten=False):
-    # Add custom JSON processing logic
-    if flatten:
-        return flatten_json(json_data)
-    return json.dumps(json_data, indent=2)
+**No tables showing:**
+```bash
+# Verify tables exist and have data
+psql -d pythonformer -c "\dt"
+psql -d pythonformer -c "SELECT COUNT(*) FROM trajectories;"
 ```
 
-## Performance Optimization
+**JSON paths not working:**
+```bash
+# Verify PostgreSQL version (need 9.3+)
+psql -d pythonformer -c "SELECT version();"
 
-- Connection pooling for database connections
-- Debounced search functionality
-- Efficient JSON parsing and flattening
-- Pagination for large datasets
-- Smart data type detection caching
+# Test JSON query manually
+psql -d pythonformer -c "SELECT metadata_json->>'task_id' FROM trajectories LIMIT 1;"
+```
 
-# Directory Structure
-- db_dash/
-  - static/
-    - index.html
-    - styles.css
-  - sqlDASHBOARD.py
-  - readme.md
+**Slow queries:**
+```sql
+-- Add indexes for common queries
+CREATE INDEX idx_trajectories_task_id ON trajectories((metadata_json->>'task_id'));
+CREATE INDEX idx_trajectories_created_at ON trajectories(created_at DESC);
+CREATE INDEX idx_rollouts_group_id ON rollouts(group_id);
+```
+
+## Directory Structure
+
+```
+pythonformer/core/dashboard/
+├── app.py              # FastAPI application
+├── static/
+│   ├── index.html      # Single-page application
+│   ├── styles.css      # Dashboard styling
+│   ├── marketagents_logo.png
+│   └── marketagents_logo.jpg
+└── readme.md           # This file
+```
+
+## Future Enhancements
+
+- Real-time updates via WebSockets
+- Custom dashboard layouts
+- Export to CSV/Excel
+- Advanced filtering UI
+- Rollout comparison view
+- Token cost calculator
+- Model performance analytics
+- A/B test visualization

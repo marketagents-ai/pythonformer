@@ -108,7 +108,7 @@ async def test_hotpotqa_repl_session_uploads_documents(monkeypatch: pytest.Monke
     executed: List[str] = []
 
     class DummyRepl:
-        def execute(self, code: str):
+        async def execute(self, code: str):
             executed.append(code)
             return type("Execution", (), {"error": None})()
 

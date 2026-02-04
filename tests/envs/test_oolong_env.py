@@ -53,7 +53,7 @@ async def test_oolong_environment_rollout_with_mocked_repl(monkeypatch: pytest.M
             self.reward = 0.0
 
     class DummyRepl:
-        def execute(self, code: str) -> DummyExecution:
+        async def execute(self, code: str) -> DummyExecution:
             return DummyExecution()
 
     @asynccontextmanager
@@ -189,7 +189,8 @@ def test_oolong_environment_format_initial_message():
     assert "<file" not in message_no_context
 
 
-def test_oolong_environment_upload_context_to_workspace():
+@pytest.mark.asyncio
+async def test_oolong_environment_upload_context_to_workspace():
     """Test context upload functionality."""
     env = OolongEnv()
     
@@ -197,7 +198,7 @@ def test_oolong_environment_upload_context_to_workspace():
         def __init__(self):
             self.executed_snippets = []
             
-        def execute(self, code: str):
+        async def execute(self, code: str):
             self.executed_snippets.append(code)
             execution = type('Execution', (), {
                 'error': None,
@@ -209,7 +210,7 @@ def test_oolong_environment_upload_context_to_workspace():
     mock_repl = MockRepl()
     test_context = "Test context for upload"
     
-    env._upload_context_to_workspace(mock_repl, test_context)
+    await env._upload_context_to_workspace(mock_repl, test_context)
     
     # Should have executed snippets
     assert len(mock_repl.executed_snippets) > 0
@@ -217,14 +218,14 @@ def test_oolong_environment_upload_context_to_workspace():
     
     # Test with None context
     mock_repl_empty = MockRepl()
-    env._upload_context_to_workspace(mock_repl_empty, None)
+    await env._upload_context_to_workspace(mock_repl_empty, None)
     
     # Should not execute anything
     assert len(mock_repl_empty.executed_snippets) == 0
     
     # Test with empty context
     mock_repl_empty_str = MockRepl()
-    env._upload_context_to_workspace(mock_repl_empty_str, "")
+    await env._upload_context_to_workspace(mock_repl_empty_str, "")
     
     # Should not execute anything
     assert len(mock_repl_empty_str.executed_snippets) == 0

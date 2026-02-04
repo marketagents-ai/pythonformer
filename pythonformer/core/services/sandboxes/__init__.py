@@ -20,7 +20,7 @@ Usage:
     sandbox = REPLSandbox(config=config)
     
     async with sandbox.session(context="data") as state:
-        result = sandbox.execute("print(1 + 1)")
+        result = await sandbox.execute("print(1 + 1)")
         print(f"Output: {result.output}")
         print(f"Iteration: {state.episode.iteration}")
     
@@ -31,8 +31,8 @@ Usage:
     sandbox = DockerSandboxService(config=config, instance_id="task-001")
     
     async with sandbox.session() as state:
-        result = sandbox.execute_bash("ls -la /testbed")
-        result = sandbox.execute("import os; print(os.getcwd())")
+        result = await sandbox.execute_bash("ls -la /testbed")
+        result = await sandbox.execute("import os; print(os.getcwd())")
 """
 
 # Configuration and state models from core/models (canonical location)

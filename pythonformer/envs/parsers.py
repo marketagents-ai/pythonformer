@@ -15,6 +15,9 @@ BOXED_PATTERN = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 REPL_TAG_PATTERN = re.compile(r"<repl>")
 STATE_TAG_PATTERN = re.compile(r"<state>")
 SUB_AGENT_TAG_PATTERN = re.compile(r"<sub_agent")
+THINK_TAG_PATTERN = re.compile(r"<think>.*?</think>", re.DOTALL)
+# Also detect orphaned think tags (opening or closing without pair)
+ORPHANED_THINK_PATTERN = re.compile(r"(?:^|[^<])(?:</think>|<think>(?!.*?</think>))", re.DOTALL)
 
 
 def extract_python_blocks(text: str) -> List[str]:
@@ -67,23 +70,48 @@ def strip_final_answer(text: str) -> str:
     return FINAL_ANSWER_PATTERN.sub("", text).strip()
 
 
-def has_hallucinated_repl(text: str) -> bool:
-    """Return True when the assistant response contains system-provided tags."""
-
-    return bool(
+def has_hallucinated_repl(text: str, allow_think: bool = False) -> bool:
+    """Return True when the assistant response contains system-provided tags.
+    
+    Args:
+        text: The response text to check
+        allow_think: If True, <think> tags are allowed and not considered hallucinated
+    """
+    has_system_tags = bool(
         REPL_TAG_PATTERN.search(text)
         or STATE_TAG_PATTERN.search(text)
         or SUB_AGENT_TAG_PATTERN.search(text)
     )
+    
+    if not allow_think:
+        has_system_tags = has_system_tags or bool(THINK_TAG_PATTERN.search(text)) or bool(ORPHANED_THINK_PATTERN.search(text))
+    
+    return has_system_tags
 
 
-def strip_hallucinated_repl(text: str) -> str:
-    """Remove hallucinated <repl>, <state>, and <sub_agent> tags from text."""
-
+def strip_hallucinated_repl(text: str, allow_think: bool = False) -> str:
+    """Remove hallucinated system tags from text.
+    
+    Args:
+        text: The response text to clean
+        allow_think: If True, <think> tags are preserved
+    """
     cleaned = re.sub(r"<repl>.*?</repl>", "", text, flags=re.DOTALL)
     cleaned = re.sub(r"<state>.*?</state>", "", cleaned, flags=re.DOTALL)
     cleaned = re.sub(r"<sub_agent[^>]*>.*?</sub_agent>", "", cleaned, flags=re.DOTALL)
+    
+    if not allow_think:
+        cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL)
+        # Also remove orphaned think tags
+        cleaned = re.sub(r"</think>", "", cleaned)
+        cleaned = re.sub(r"<think>", "", cleaned)
+    
     return cleaned.strip()
+
+
+def extract_think_blocks(text: str) -> List[str]:
+    """Extract content from <think>...</think> blocks."""
+    return THINK_TAG_PATTERN.findall(text)
 
 
 __all__ = [
@@ -91,6 +119,7 @@ __all__ = [
     "extract_code_blocks",
     "extract_final_answer",
     "extract_boxed_answers",
+    "extract_think_blocks",
     "strip_final_answer",
     "has_hallucinated_repl",
     "strip_hallucinated_repl",

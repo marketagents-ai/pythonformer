@@ -18,17 +18,19 @@ from ..config import (
     SubLLMSettings,
 )
 from ..environment import Environment, EnvironmentError, Task, register_environment
+from ..workspace_utils import format_workspace_context
 
 DOC_FILENAME_PREFIX = "doc"
 DOC_FILENAME_PATTERN = "{prefix}_{index:02d}_{slug}.txt"
-DOC_CHUNK_SIZE = 8_000
+# Larger chunks for efficiency (REPL can handle up to ~1MB per request)
+DOC_CHUNK_SIZE = 100_000
 
 INSTRUCTIONS = (
     "<instructions>\n"
     "HotpotQA multi-hop strategy:\n"
-    "1. Documents are saved individually using doc_XX_Title.txt naming.\n"
-    "2. Start every task by calling list_files(\"doc_*.txt\") to inspect what is available.\n"
-    "3. Use read_file or search_files to pull in only the relevant passages.\n"
+    "1. Multiple documents are saved in your workspace with doc_XX_Title.txt naming.\n"
+    "2. Each document is provided in a <file> tag showing filename, size, and title.\n"
+    "3. Use read_file('filename.txt') to load specific documents.\n"
     "4. Combine evidence across documents with Python before finalizing your answer.\n"
     "5. Use sub_agent(...) when you need semantic extraction (names, dates, relations).\n"
     "</instructions>"
@@ -68,6 +70,7 @@ DEFAULT_HOTPOTQA_CONFIG = EnvConfig(
         },
         context_processor="hotpotqa",
         batch_size=4,
+        num_rollouts=1,
         limit=None,
         include_instructions=True,
         output_dir="outputs/pythonformer_hotpotqa",
@@ -82,7 +85,11 @@ DEFAULT_HOTPOTQA_CONFIG = EnvConfig(
 
 @register_environment(name="hotpotqa", env_type=EnvironmentType.HOTPOTQA)
 class HotpotQAEnv(Environment):
-    """Environment for multi-hop question answering across multiple documents."""
+    """Environment for multi-hop question answering across multiple documents.
+
+    Supports parallel rollouts per task (config.dataset.num_rollouts > 1):
+    overrides repl_sessions to upload documents to each of G sessions before yielding.
+    """
 
     name: str = "hotpotqa"
     default_config: ClassVar[EnvConfig] = DEFAULT_HOTPOTQA_CONFIG
@@ -184,13 +191,22 @@ class HotpotQAEnv(Environment):
         if not documents:
             return task.prompt
 
-        doc_lines = "\n".join(
-            f"- {doc['filename']} ({len(doc['content'])} chars)" for doc in documents
-        )
-        return (
-            f"{task.prompt}\n\n"
-            "The following documents have been saved in your workspace (use list_files('doc_*.txt')):\n"
-            f"{doc_lines}"
+        files = [
+            {
+                "filename": doc["filename"],
+                "content_length": len(doc["content"]),
+                "title": doc.get("title", doc["filename"]),
+            }
+            for doc in documents
+        ]
+        
+        instructions = self.get_environment_instructions(task)
+        
+        return format_workspace_context(
+            prompt=task.prompt,
+            files=files,
+            file_type="txt",
+            instructions=instructions if instructions else None,
         )
 
     def enable_bash_for_task(self, task: Task) -> bool:  # type: ignore[override]
@@ -210,8 +226,28 @@ class HotpotQAEnv(Environment):
             enable_bash=enable_bash,
             sub_agent_config=sub_agent_config,
         ) as repl:
-            self._upload_documents(repl, documents)
+            await self._upload_documents(repl, documents)
             yield repl
+
+    @asynccontextmanager
+    async def repl_sessions(  # type: ignore[override]
+        self,
+        *,
+        context: Optional[str] = None,
+        enable_bash: bool = False,
+        sub_agent_config: Optional[Dict[str, Any]] = None,
+        num_sessions: int = 1,
+    ):
+        documents = self._deserialize_documents(context) if context else []
+        async with super().repl_sessions(
+            context=None,
+            enable_bash=enable_bash,
+            sub_agent_config=sub_agent_config,
+            num_sessions=num_sessions,
+        ) as repls:
+            for repl in repls:
+                await self._upload_documents(repl, documents)
+            yield repls
 
     # ------------------------------------------------------------------
     # Document helpers
@@ -319,21 +355,27 @@ class HotpotQAEnv(Environment):
             .replace("\r", "\\r")
         )
 
+    @staticmethod
+    def _escape_filename(filename: str) -> str:
+        """Escape filename for use inside a single-quoted Python string."""
+        return filename.replace("\\", "\\\\").replace("'", "\\'")
+
     def _generate_document_snippets(self, filename: str, content: str) -> List[str]:
         snippets: List[str] = []
+        safe_name = self._escape_filename(filename)
         for idx in range(0, len(content), DOC_CHUNK_SIZE):
             chunk = content[idx : idx + DOC_CHUNK_SIZE]
             mode = "w" if idx == 0 else "a"
             escaped = self._escape_chunk(chunk)
             snippets.append(
-                f"with open('{filename}', '{mode}') as f:\n"
+                f"with open('{safe_name}', '{mode}') as f:\n"
                 f"    f.write('{escaped}')"
             )
         if not snippets:
-            snippets.append(f"open('{filename}', 'w').close()")
+            snippets.append(f"open('{safe_name}', 'w').close()")
         return snippets
 
-    def _upload_documents(self, repl, documents: List[Dict[str, str]]) -> None:
+    async def _upload_documents(self, repl, documents: List[Dict[str, str]]) -> None:
         for doc in documents:
             filename = doc.get("filename")
             content = doc.get("content", "")
@@ -342,7 +384,7 @@ class HotpotQAEnv(Environment):
             for snippet in self._generate_document_snippets(filename, content):
                 if self.config.debug:
                     print(f"[DEBUG] Uploading snippet to {filename}:\n{snippet}")
-                result = repl.execute(snippet)
+                result = await repl.execute(snippet)
                 if result.error:
                     raise EnvironmentError(
                         f"Failed to upload document '{filename}': {result.error}"

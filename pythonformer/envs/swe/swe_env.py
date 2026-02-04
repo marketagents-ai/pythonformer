@@ -6,6 +6,7 @@ that provide access to repository code at /testbed.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence
 
 from datasets import load_dataset
@@ -20,9 +21,16 @@ from ..config import (
     EnvironmentType,
     LLMClientType,
     REPLSettings,
+    RolloutTerminationPolicy,
     SubLLMSettings,
 )
 from ..environment import Environment, EnvironmentError, Task, register_environment
+from ..workspace_utils import format_workspace_context
+
+# Import SWE-specific reward functions to register them
+from . import swe_rewards  # noqa: F401
+
+logger = logging.getLogger(__name__)
 
 
 # =============================================================================
@@ -147,7 +155,7 @@ ENV_INSTRUCTIONS = (
 
 DEFAULT_SWE_CONFIG = EnvConfig(
     name="swe",
-    main_model="Hermes-4-70B",
+    main_model="Hermes-4-405B",
     main_client=LLMClientType.LITELLM,
     main_temperature=0.7,
     main_max_tokens=8192,
@@ -156,7 +164,7 @@ DEFAULT_SWE_CONFIG = EnvConfig(
         max_output_chars=16384,
         max_output_lines=1000,
         timeout_seconds=300,
-        max_turns=50,  # SWE tasks often need more iterations
+        max_turns=20,  # SWE tasks often need more iterations
     ),
     sub_llm=SubLLMSettings(
         model="Hermes-4-70B",
@@ -165,6 +173,16 @@ DEFAULT_SWE_CONFIG = EnvConfig(
         timeout_seconds=60,
         max_tokens=2048,
         temperature=0.5,
+    ),
+    # More lenient termination policy for SWE tasks
+    # SWE tasks are complex and may require trial and error
+    rollout_termination_policy=RolloutTerminationPolicy(
+        terminate_on_format_violation=True,  # Still enforce format
+        max_format_violations=1,
+        max_consecutive_errors=5,  # More lenient (default: 3)
+        max_total_errors=10,  # More lenient (default: 5)
+        enable_max_turns_termination=True,
+        min_code_blocks_before_answer=1,
     ),
     dataset=DatasetSettings(
         environment=EnvironmentType.SWE,
@@ -178,14 +196,15 @@ DEFAULT_SWE_CONFIG = EnvConfig(
             "context": None,
         },
         filter_repos=["swesmith/pytest-dev__iniconfig.16793ead"],
-        batch_size=4,  
+        batch_size=4,
+        num_rollouts=1,
         limit=10,
         include_instructions=True,
         output_dir="outputs/pythonformer",
         output_sharegpt=True,
         mask_observations=False,
         enable_rewards=True,
-        reward_function="simple",
+        reward_function="swe_progress",  # Use SWE-specific reward function
     ),
     debug=False,
 )
@@ -199,12 +218,15 @@ DEFAULT_SWE_CONFIG = EnvConfig(
 @register_environment(name="swe", env_type=EnvironmentType.SWE)
 class SWEEnv(Environment):
     """SWE environment for code editing and bug fixing tasks.
-    
-    This environment:
+
     - Loads tasks from SWE-bench format datasets
     - Optionally uses Docker containers with repository code at /testbed
     - Supports both Python and bash execution
     - Evaluates based on test results
+
+    Supports parallel rollouts per task (config.dataset.num_rollouts > 1):
+    overrides repl_sessions so that Docker tasks use one container with G
+    REPL sessions; non-Docker tasks use base repl_sessions with G sessions.
     """
 
     name: str = "swe"
@@ -319,6 +341,10 @@ class SWEEnv(Environment):
     # Behaviour hooks
     # ------------------------------------------------------------------
     
+    def prepare_repl_context(self, task: Task) -> Optional[str]:
+        """Return None - SWE tasks don't need context uploaded."""
+        return None
+    
     async def run_task(self, task: Task) -> Any:
         self._current_task = task
         try:
@@ -364,14 +390,15 @@ class SWEEnv(Environment):
             )
             
             # Create session
-            session_id = sandbox.create_session(
+            session_id = await sandbox.create_session(
                 context=context,
                 sub_agent_config=sub_agent_config,
             )
             try:
-                yield SandboxSession(sandbox, session_id)
+                session = SandboxSession(sandbox, session_id)
+                yield session
             finally:
-                sandbox.delete_session(session_id)
+                await sandbox.delete_session(session_id)
         else:
             # Standard local REPL
             async with super().repl_session(
@@ -380,6 +407,59 @@ class SWEEnv(Environment):
                 sub_agent_config=sub_agent_config
             ) as repl:
                 yield repl
+
+    @asynccontextmanager
+    async def repl_sessions(
+        self,
+        *,
+        context: Optional[str] = None,
+        enable_bash: bool = False,
+        sub_agent_config: Optional[Dict[str, Any]] = None,
+        num_sessions: int = 1,
+    ):
+        """Create multiple sessions; for Docker tasks uses one container with num_sessions REPL sessions."""
+        task = self._current_task
+        if (
+            task
+            and not self.config.dataset.skip_docker
+            and task.metadata.get("image_name")
+            and num_sessions >= 1
+        ):
+            from pythonformer.core.services.sandboxes import DockerSandboxService
+            from pythonformer.core.models.sandbox import SandboxConfig
+            from ..environment import SandboxSession
+
+            image_name = task.metadata["image_name"]
+            instance_id = task.id
+            config = SandboxConfig.for_swe(docker_image=image_name)
+            config.session.max_output_chars = self.config.repl.max_output_chars
+            config.session.max_iterations = self.config.repl.max_turns
+            config.session.enable_bash = enable_bash
+
+            sandbox = DockerSandboxService(config=config, instance_id=instance_id)
+            session_ids: List[str] = []
+            try:
+                for _ in range(num_sessions):
+                    sid = await sandbox.create_session(
+                        context=context,
+                        sub_agent_config=sub_agent_config,
+                    )
+                    session_ids.append(sid)
+                yield [SandboxSession(sandbox, sid) for sid in session_ids]
+            finally:
+                for sid in session_ids:
+                    try:
+                        await sandbox.delete_session(sid)
+                    except Exception:
+                        pass
+        else:
+            async with super().repl_sessions(
+                context=context,
+                enable_bash=enable_bash,
+                sub_agent_config=sub_agent_config,
+                num_sessions=num_sessions,
+            ) as repls:
+                yield repls
 
     # ------------------------------------------------------------------
     # Behaviour hooks
@@ -400,19 +480,19 @@ class SWEEnv(Environment):
         meta = task.metadata
         
         # Build problem description
-        parts = [task.prompt]
+        prompt = task.prompt
         
         # Add repository info if available
         repo = meta.get("repo", "")
         if repo:
-            parts.append(f"\n\nRepository: {repo}")
+            prompt += f"\n\nRepository: {repo}"
         
         # Add hints if available
         hints = meta.get("hints")
         if hints:
-            parts.append(f"\nHints: {hints}")
+            prompt += f"\nHints: {hints}"
         
-        return "\n".join(parts)
+        return prompt
 
     def enable_bash_for_task(self, task: Task) -> bool:
         """SWE tasks always need bash."""

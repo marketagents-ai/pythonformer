@@ -52,7 +52,7 @@ async def test_math_environment_rollout_with_mocked_repl(monkeypatch: pytest.Mon
             self.reward = 0.0
 
     class DummyRepl:
-        def execute(self, code: str) -> DummyExecution:
+        async def execute(self, code: str) -> DummyExecution:
             return DummyExecution()
 
     @asynccontextmanager

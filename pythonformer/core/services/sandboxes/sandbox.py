@@ -147,7 +147,7 @@ class SandboxService(BaseModel, ABC):
     # ========================================================================
     
     @abstractmethod
-    def create_session(
+    async def create_session(
         self,
         *,
         context: Optional[str] = None,
@@ -165,7 +165,7 @@ class SandboxService(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def execute(
+    async def execute(
         self, code: str, session_id: Optional[str] = None
     ) -> "ExecutionResult":
         """Execute Python code in the sandbox.
@@ -180,7 +180,7 @@ class SandboxService(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def execute_bash(
+    async def execute_bash(
         self,
         code: str,
         timeout: Optional[int] = None,
@@ -199,7 +199,7 @@ class SandboxService(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def get_state(self, session_id: Optional[str] = None) -> Dict[str, Any]:
+    async def get_state(self, session_id: Optional[str] = None) -> Dict[str, Any]:
         """Get current session state.
 
         Args:
@@ -211,7 +211,7 @@ class SandboxService(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def reset_session(self, session_id: Optional[str] = None) -> None:
+    async def reset_session(self, session_id: Optional[str] = None) -> None:
         """Reset session to initial state.
 
         Args:
@@ -220,7 +220,7 @@ class SandboxService(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def delete_session(self, session_id: Optional[str] = None) -> None:
+    async def delete_session(self, session_id: Optional[str] = None) -> None:
         """Delete session and cleanup resources.
 
         Args:
@@ -229,7 +229,7 @@ class SandboxService(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def health_check(self) -> bool:
+    async def health_check(self) -> bool:
         """Check if the sandbox backend is healthy.
 
         Returns:
@@ -318,12 +318,12 @@ class SandboxService(BaseModel, ABC):
             except Exception as e:
                 logger.warning(f"Cleanup hook failed: {e}")
     
-    def cleanup_all_sessions(self) -> None:
+    async def cleanup_all_sessions(self) -> None:
         """Delete all active sessions."""
         session_ids = list(self._active_sessions.keys())
         for sid in session_ids:
             try:
-                self.delete_session(sid)
+                await self.delete_session(sid)
             except Exception as e:
                 logger.warning(f"Failed to delete session {sid}: {e}")
     
@@ -336,8 +336,7 @@ class SandboxService(BaseModel, ABC):
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        """Context manager exit - cleanup all sessions."""
-        self.cleanup_all_sessions()
+        """Context manager exit - runs cleanup hooks only. Use async session() for session cleanup."""
         self.run_cleanup_hooks()
         return False
     
@@ -356,7 +355,7 @@ class SandboxService(BaseModel, ABC):
             ```python
             service = REPLSandbox()
             async with service.session(context="data") as state:
-                result = service.execute("print('hello')")
+                result = await service.execute("print('hello')")
                 print(f"Iteration: {state.episode.iteration}")
             ```
 
@@ -367,7 +366,7 @@ class SandboxService(BaseModel, ABC):
         Yields:
             SessionState for the active session
         """
-        session_id = self.create_session(
+        session_id = await self.create_session(
             context=context,
             config_override=config_override,
         )
@@ -377,7 +376,7 @@ class SandboxService(BaseModel, ABC):
                 state.mark_ready()
             yield state or SessionState()
         finally:
-            self.delete_session(session_id)
+            await self.delete_session(session_id)
     
     # ========================================================================
     # Utility Methods

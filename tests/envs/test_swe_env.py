@@ -146,29 +146,20 @@ async def test_swe_rollout_mocked(swe_config, monkeypatch):
     # But repl_session does local import.
     # We can patch `pythonformer.core.services.sandboxes.DockerSandboxService`
     
+    from unittest.mock import AsyncMock
     with patch("pythonformer.core.services.sandboxes.DockerSandboxService") as MockService:
         mock_service_instance = MockService.return_value
         
-        # Mock create_session
-        mock_service_instance.create_session.return_value = "session-1"
+        # Mock create_session (async)
+        mock_service_instance.create_session = AsyncMock(return_value="session-1")
+        mock_service_instance.delete_session = AsyncMock()
         
-        # Mock SandboxSession (the proxy)
-        # SandboxSession takes (service, session_id)
-        # We need to verify that SandboxSession calls service.execute_bash
-        
-        # We can't easily mock SandboxSession since it's imported in the method too.
-        # But we can mock `pythonformer.envs.environment.SandboxSession` using patch.
-        
+        # Mock SandboxSession (the proxy) - execute/execute_bash are async
         with patch("pythonformer.envs.environment.SandboxSession") as MockSessionProxy:
-            # We want the real SandboxSession behavior? No, generic wrapper.
-            # If we mock the proxy, we can check calls on the proxy.
-            # But the Environment code calls `repl.execute` or `repl.execute_bash`.
-            # If repl is a Mock, it works.
-            
             mock_proxy = MagicMock()
             MockSessionProxy.return_value = mock_proxy
-            mock_proxy.execute.return_value = ExecutionResult(success=True, output="ok")
-            mock_proxy.execute_bash.return_value = ExecutionResult(success=True, output="file1")
+            mock_proxy.execute = AsyncMock(return_value=ExecutionResult(success=True, output="ok"))
+            mock_proxy.execute_bash = AsyncMock(return_value=ExecutionResult(success=True, output="file1"))
             
             env = SWEEnv(config=swe_config)
             

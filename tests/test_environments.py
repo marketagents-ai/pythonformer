@@ -60,9 +60,10 @@ from pythonformer.core.services import ServiceContainer, SandboxService
 
 @pytest.mark.asyncio
 async def test_environment_uses_injected_sandbox(config: EnvConfig):
-    # Create mock sandbox service
+    # Create mock sandbox service (async methods)
     mock_sandbox = MagicMock(spec=SandboxService)
-    mock_sandbox.create_session.return_value = "session-123"
+    mock_sandbox.create_session = AsyncMock(return_value="session-123")
+    mock_sandbox.delete_session = AsyncMock()
     
     # Mock execute to return a result with the answer "42"
     mock_result = MagicMock()
@@ -70,7 +71,7 @@ async def test_environment_uses_injected_sandbox(config: EnvConfig):
     mock_result.success = True
     mock_result.files_created = []
     mock_result.files_modified = []
-    mock_sandbox.execute.return_value = mock_result
+    mock_sandbox.execute = AsyncMock(return_value=mock_result)
     
     container = ServiceContainer(sandbox=mock_sandbox)
     
@@ -90,13 +91,60 @@ async def test_environment_uses_injected_sandbox(config: EnvConfig):
         task = Task(id="test-1", prompt="Calculate 42")
         result = await env.run_task(task)
     
-    # Verify sandbox usage
+    # Verify sandbox usage (async methods)
     mock_sandbox.create_session.assert_called_once()
     mock_sandbox.execute.assert_called_with("print(42)", session_id="session-123")
-    mock_sandbox.delete_session.assert_called_with("session-123")
+    mock_sandbox.delete_session.assert_any_call("session-123")
     
     assert result.success
     assert result.final_answer == "The answer is \\boxed{42}."
+
+
+@pytest.mark.asyncio
+async def test_environment_multi_rollout_uses_repl_sessions(config: EnvConfig):
+    """With num_rollouts=2, env creates 2 sandbox sessions and returns best by total_reward."""
+    mock_sandbox = MagicMock(spec=SandboxService)
+    mock_sandbox.create_session = AsyncMock(side_effect=["session-1", "session-2"])
+    mock_sandbox.delete_session = AsyncMock()
+
+    mock_result = MagicMock()
+    mock_result.output = "42"
+    mock_result.success = True
+    mock_result.files_created = []
+    mock_result.files_modified = []
+    mock_result.reward = 0.5
+    mock_sandbox.execute = AsyncMock(return_value=mock_result)
+
+    mock_inference = MagicMock()
+    mock_inference.batch_generate_identical = AsyncMock(
+        return_value=[
+            "Let's calculate.\n<python>\nprint(42)\n</python>",
+            "Let's calculate.\n<python>\nprint(42)\n</python>",
+        ]
+    )
+    mock_inference.batch_generate_conversations = AsyncMock(
+        return_value=[
+            "<final_answer>The answer is \\boxed{42}.</final_answer>",
+            "<final_answer>The answer is \\boxed{42}.</final_answer>",
+        ]
+    )
+
+    container = ServiceContainer(sandbox=mock_sandbox)
+    config.dataset.num_rollouts = 2
+    config.repl.max_turns = 2
+    env = MathPythonEnv(config=config, services=container, num_rollouts=2)
+    env._inference_service = mock_inference
+
+    task = Task(id="test-1", prompt="Calculate 42")
+    result = await env.run_task(task)
+
+    assert mock_sandbox.create_session.call_count == 2
+    assert mock_sandbox.delete_session.call_count == 2
+    mock_inference.batch_generate_identical.assert_called_once()
+    mock_inference.batch_generate_conversations.assert_called()
+    assert result.success
+    assert "42" in result.final_answer
+
 
 if __name__ == "__main__":
     import asyncio

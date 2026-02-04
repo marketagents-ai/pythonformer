@@ -229,6 +229,11 @@ class SessionConfig(BaseModel):
         description="Python packages to pre-import"
     )
     
+    startup_commands: List[str] = Field(
+        default_factory=list,
+        description="Shell commands to run at container startup (e.g., ['pip install -e /testbed'])"
+    )
+    
     setup_code: Optional[str] = Field(
         default=None,
         description="Optional setup code to run at session start"
@@ -312,6 +317,9 @@ class SandboxConfig(BaseModel):
                 max_output_chars=16384,
                 enable_bash=True,
                 packages=["pytest", "git"],
+                startup_commands=[
+                    "pip install -q -e /testbed 2>&1 || echo 'Note: /testbed installation failed or not applicable'"
+                ],
             ),
         )
     

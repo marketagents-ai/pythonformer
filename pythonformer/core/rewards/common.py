@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Type
+from typing import Any, Dict
 
-from pythonformer.core.rewards.base import RewardFunction
+from pythonformer.core.rewards.base import RewardFunction, register_reward_function
 from pythonformer.core.models import TrajectoryMetrics
 
 
+@register_reward_function("simple")
 class SimpleCorrectness(RewardFunction):
     """
     Simple binary reward: +1 for correct, -0.5 for incorrect, 0 for unknown.
@@ -32,6 +33,7 @@ class SimpleCorrectness(RewardFunction):
         }
 
 
+@register_reward_function("efficiency")
 class EfficiencyAware(RewardFunction):
     """
     Reward that considers both correctness and efficiency.
@@ -96,6 +98,7 @@ class EfficiencyAware(RewardFunction):
         }
 
 
+@register_reward_function("normalized")
 class NormalizedReward(RewardFunction):
     """
     Normalized reward that scales by trajectory length.
@@ -127,17 +130,15 @@ class NormalizedReward(RewardFunction):
         }
 
 
-# Registry of available reward functions
-REWARD_FUNCTIONS: Dict[str, Type[RewardFunction]] = {
-    "simple": SimpleCorrectness,
-    "efficiency": EfficiencyAware,
-    "normalized": NormalizedReward,
-}
+# For backwards compatibility
+from pythonformer.core.rewards.base import get_reward_function, list_reward_functions
 
-
-def get_reward_function(name: str, **kwargs) -> RewardFunction:
-    """Get a reward function by name."""
-    if name not in REWARD_FUNCTIONS:
-        raise ValueError(f"Unknown reward function: {name}. Available: {list(REWARD_FUNCTIONS.keys())}")
-    
-    return REWARD_FUNCTIONS[name](**kwargs)
+__all__ = [
+    "RewardFunction",
+    "SimpleCorrectness",
+    "EfficiencyAware",
+    "NormalizedReward",
+    "get_reward_function",
+    "list_reward_functions",
+    "register_reward_function",
+]

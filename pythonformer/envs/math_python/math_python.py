@@ -21,10 +21,11 @@ ENV_INSTRUCTIONS = (
 
 DEFAULT_MATH_CONFIG = EnvConfig(
     name="math-python",
-    main_model="Hermes-4-70B",
+    main_model="Hermes-4-405B",
     main_client=LLMClientType.LITELLM,
     main_temperature=0.7,
     main_max_tokens=4096,
+    enable_reasoning=False,  # Disable <think> blocks by default (enable with --enable-reasoning flag)
     repl=REPLSettings(
         server_url="http://localhost:5003",
         max_output_chars=8192,
@@ -44,7 +45,7 @@ DEFAULT_MATH_CONFIG = EnvConfig(
         environment=EnvironmentType.MATH_PYTHON,
         dataset_name="nvidia/Nemotron-Math-v2",
         dataset_config=None,
-        dataset_split="medium",
+        dataset_split="low",  # Easiest split
         field_mapping={
             "id": "uuid",
             "prompt": "problem",
@@ -52,6 +53,7 @@ DEFAULT_MATH_CONFIG = EnvConfig(
             "context": None,
         },
         batch_size=4,
+        num_rollouts=1,
         limit=100,
         include_instructions=True,
         output_dir="outputs/pythonformer",
@@ -66,7 +68,12 @@ DEFAULT_MATH_CONFIG = EnvConfig(
 
 @register_environment(name="math-python", env_type=EnvironmentType.MATH_PYTHON)
 class MathPythonEnv(Environment):
-    """Standalone math reasoning environment powered by Python execution."""
+    """Standalone math reasoning environment powered by Python execution.
+
+    Supports parallel rollouts per task: set config.dataset.num_rollouts > 1 (or
+    --num-rollouts) for best-of-N / GRPO. Uses base repl_sessions to create G
+    sandbox sessions per task; no env-specific overrides needed.
+    """
 
     name: str = "math-python"
     default_config: ClassVar[EnvConfig] = DEFAULT_MATH_CONFIG
@@ -78,6 +85,11 @@ class MathPythonEnv(Environment):
             config = EnvConfig(**config)
 
         data["config"] = config
+        
+        # Use MathematicalVerifier for math tasks to handle LaTeX and mathematical equivalence
+        from pythonformer.core.models.parsers import MathematicalVerifier
+        data["answer_verifier"] = MathematicalVerifier(tolerance=1e-6)
+        
         super().__init__(**data)
 
     # ------------------------------------------------------------------

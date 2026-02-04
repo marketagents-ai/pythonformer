@@ -20,7 +20,17 @@ from pydantic import ConfigDict
 from pythonformer.core.services.storage.db import AsyncDatabase, HAS_ASYNCPG
 STORAGE_AVAILABLE = HAS_ASYNCPG
 
-from pythonformer.core.models.trajectory import TrajectoryResult, Turn, TrajectoryResultDB, TurnDB
+from pythonformer.core.models.trajectory import (
+    TrajectoryResult, 
+    Turn, 
+    TrajectoryResultDB, 
+    TurnDB,
+    RolloutGroup,
+    RolloutGroupDB,
+    RolloutState,
+    RolloutStateDB,
+    RolloutStatus
+)
 from pythonformer.core.models.execution import ExecutionResult, ExecutionResultDB
 from pythonformer.core.models.sandbox import SessionState, SandboxSessionDB
 from pythonformer.core.services.storage.storage import StorageService, StorageSession
@@ -105,13 +115,19 @@ class SQLStorageService(StorageService):
             else:
                 raise
         
-        # Apply schema
+        # Apply schema only if schema_path is set and file exists
         if self.schema_path and os.path.exists(self.schema_path):
             with open(self.schema_path, "r") as f:
                 schema_sql = f.read()
             
-            async with self._db.safe_transaction() as conn:
-                await conn.execute(schema_sql)
+            try:
+                async with self._db.safe_transaction() as conn:
+                    await conn.execute(schema_sql)
+            except Exception as e:
+                # Log but don't fail if schema already exists
+                logging.getLogger("pythonformer.storage").debug(
+                    f"Schema application skipped (may already exist): {e}"
+                )
             
         self._is_initialized = True
 
@@ -270,10 +286,12 @@ class SQLEnvStorageSession(StorageSession):
 class EnvStorageService(SQLStorageService):
     """Specific implementation for Pythonformer environment data."""
     
+    _skip_schema: bool = False  # Internal flag to skip schema application
+    
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
-        if not self.schema_path:
-            # Set default schema path (now in the same directory)
+        # Set default schema path if not provided
+        if self.schema_path is None and not self._skip_schema:
             self.schema_path = os.path.join(
                 os.path.dirname(__file__),
                 "schema.sql"
@@ -286,17 +304,41 @@ class EnvStorageService(SQLStorageService):
         environment: str,
         model_name: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        rollout_id: Optional[UUID] = None,
+        rollout_group_id: Optional[UUID] = None,
     ) -> UUID:
+        """Store a trajectory with optional rollout tracking.
+        
+        Args:
+            trajectory: TrajectoryResult instance
+            task_id: Task ID from dataset
+            environment: Environment name
+            model_name: LLM model name (optional)
+            metadata: Additional metadata (optional)
+            rollout_id: Parent rollout ID (optional, for GRPO)
+            rollout_group_id: Parent rollout group ID (optional, for GRPO)
+            
+        Returns:
+            UUID of the inserted trajectory
+        """
         db_traj = TrajectoryResultDB(
             id=trajectory.id,
+            rollout_id=rollout_id or trajectory.rollout_id,
+            rollout_group_id=rollout_group_id or trajectory.rollout_group_id,
+            rollout_index=trajectory.rollout_index,
             task_id=task_id,
             environment=environment,
             success=trajectory.success,
             final_answer=trajectory.final_answer,
+            expected_answer=metadata.get("expected_answer") if metadata else None,
+            answer_correct=trajectory.answer_correct,
             num_code_blocks=trajectory.num_code_blocks,
             num_errors=trajectory.num_errors,
             total_reward=trajectory.total_reward,
             step_rewards_json=json.dumps(trajectory.step_rewards),
+            reward_function=trajectory.reward_function,
+            efficiency_score=trajectory.efficiency_score,
+            quality_score=trajectory.quality_score,
             system_prompt=trajectory.system_prompt,
             model_name=model_name or trajectory.model_name,
             metadata_json=json.dumps(metadata or trajectory.metadata)
@@ -304,26 +346,32 @@ class EnvStorageService(SQLStorageService):
 
         query = """
             INSERT INTO trajectories (
-                id, task_id, environment, success, final_answer,
+                id, rollout_id, rollout_group_id, rollout_index,
+                task_id, environment, success, final_answer, expected_answer, answer_correct,
                 num_code_blocks, num_errors, total_reward, step_rewards_json,
+                reward_function, efficiency_score, quality_score,
                 system_prompt, model_name, metadata_json
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         """
         await self._db.execute(
             query,
-            db_traj.id, db_traj.task_id, db_traj.environment, db_traj.success,
-            db_traj.final_answer, db_traj.num_code_blocks,
-            db_traj.num_errors, db_traj.total_reward,
-            db_traj.step_rewards_json,
-            db_traj.system_prompt,
-            db_traj.model_name,
-            db_traj.metadata_json
+            db_traj.id, db_traj.rollout_id, db_traj.rollout_group_id, db_traj.rollout_index,
+            db_traj.task_id, db_traj.environment, db_traj.success,
+            db_traj.final_answer, db_traj.expected_answer, db_traj.answer_correct,
+            db_traj.num_code_blocks, db_traj.num_errors, db_traj.total_reward,
+            db_traj.step_rewards_json, db_traj.reward_function,
+            db_traj.efficiency_score, db_traj.quality_score,
+            db_traj.system_prompt, db_traj.model_name, db_traj.metadata_json
         )
         
         # Optionally create a session and store turns
         session = self.create_session(trajectory.id)
         for turn in trajectory.turns:
             await session.store_turn(turn)
+            
+        logging.getLogger("pythonformer.storage").info(
+            f"Stored trajectory {trajectory.id} for task {task_id}"
+        )
             
         return trajectory.id
 
@@ -364,7 +412,15 @@ class EnvStorageService(SQLStorageService):
             step_rewards=json.loads(row["step_rewards_json"] or "[]"),
             system_prompt=row["system_prompt"],
             model_name=row["model_name"],
-            metadata=json.loads(row["metadata_json"] or "{}")
+            metadata=json.loads(row["metadata_json"] or "{}"),
+            # Rollout tracking fields
+            rollout_id=row.get("rollout_id"),
+            rollout_group_id=row.get("rollout_group_id"),
+            rollout_index=row.get("rollout_index"),
+            answer_correct=row.get("answer_correct"),
+            reward_function=row.get("reward_function"),
+            efficiency_score=row.get("efficiency_score"),
+            quality_score=row.get("quality_score"),
         )
 
     async def insert_trajectory(
@@ -373,13 +429,17 @@ class EnvStorageService(SQLStorageService):
         task_id: str,
         env_name: str,
         metadata: Optional[Dict[str, Any]] = None,
+        rollout_id: Optional[UUID] = None,
+        rollout_group_id: Optional[UUID] = None,
     ) -> UUID:
-        """Legacy wrapper for store_trajectory."""
+        """Legacy wrapper for store_trajectory with rollout support."""
         return await self.store_trajectory(
             trajectory=result,
             task_id=task_id,
             environment=env_name,
-            metadata=metadata
+            metadata=metadata,
+            rollout_id=rollout_id,
+            rollout_group_id=rollout_group_id
         )
 
     async def insert_turn(
@@ -468,7 +528,9 @@ class EnvStorageService(SQLStorageService):
         self,
         session_state: SessionState,
         environment: Optional[str] = None,
-        trajectory_id: Optional[UUID] = None
+        trajectory_id: Optional[UUID] = None,
+        rollout_id: Optional[UUID] = None,
+        rollout_group_id: Optional[UUID] = None
     ) -> UUID:
         """Insert or update a sandbox session record."""
         if self._db is None:
@@ -503,8 +565,8 @@ class EnvStorageService(SQLStorageService):
                 last_execution_at, completed_at, total_reward, 
                 total_executions, successful_executions, failed_executions, 
                 total_execution_time_ms, interpreter_json, episode_json, 
-                config_json, environment, trajectory_id
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                config_json, environment, trajectory_id, rollout_id, rollout_group_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             ON CONFLICT (id) DO UPDATE SET
                 status = EXCLUDED.status,
                 ready_at = EXCLUDED.ready_at,
@@ -517,6 +579,8 @@ class EnvStorageService(SQLStorageService):
                 total_execution_time_ms = EXCLUDED.total_execution_time_ms,
                 interpreter_json = EXCLUDED.interpreter_json,
                 episode_json = EXCLUDED.episode_json,
+                rollout_id = EXCLUDED.rollout_id,
+                rollout_group_id = EXCLUDED.rollout_group_id,
                 updated_at = CURRENT_TIMESTAMP
             RETURNING id
         """
@@ -530,9 +594,358 @@ class EnvStorageService(SQLStorageService):
             db_session.failed_executions, db_session.total_execution_time_ms,
             db_session.interpreter_json, db_session.episode_json,
             db_session.config_json, db_session.environment,
-            db_session.trajectory_id
+            db_session.trajectory_id, rollout_id, rollout_group_id
         )
         return result["id"]
+    
+    # =============================================================================
+    # Rollout Tracking Methods (NEW for GRPO)
+    # =============================================================================
+    
+    async def insert_rollout_group(self, group: RolloutGroup) -> UUID:
+        """Insert a rollout group for tracking parallel rollouts.
+        
+        Args:
+            group: RolloutGroup instance with task_id, environment, num_rollouts
+            
+        Returns:
+            UUID of the inserted rollout group
+        """
+        if self._db is None:
+            raise RuntimeError("Database unavailable")
+        
+        db_group = RolloutGroupDB(
+            id=group.id,
+            task_id=group.task_id,
+            environment=group.environment,
+            num_rollouts=group.num_rollouts,
+            num_completed=group.num_completed,
+            num_failed=group.num_failed,
+            num_error=group.num_error,
+            num_timeout=group.num_timeout,
+            best_rollout_id=group.best_rollout_id,
+            best_reward=group.best_reward,
+            reward_mean=group.reward_mean,
+            reward_std=group.reward_std,
+            reward_min=group.reward_min,
+            completed_at=group.completed_at
+        )
+        
+        # Set config via property
+        db_group.config = group.config
+        
+        query = """
+            INSERT INTO rollout_groups (
+                id, task_id, environment, num_rollouts, num_completed,
+                num_failed, num_error, num_timeout, best_rollout_id,
+                best_reward, reward_mean, reward_std, reward_min,
+                config_json, completed_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        """
+        
+        await self._db.execute(
+            query,
+            db_group.id, db_group.task_id, db_group.environment,
+            db_group.num_rollouts, db_group.num_completed,
+            db_group.num_failed, db_group.num_error, db_group.num_timeout,
+            db_group.best_rollout_id, db_group.best_reward,
+            db_group.reward_mean, db_group.reward_std, db_group.reward_min,
+            db_group.config_json, db_group.completed_at
+        )
+        
+        logging.getLogger("pythonformer.storage").info(
+            f"Inserted rollout group {group.id} for task {group.task_id}"
+        )
+        
+        return group.id
+    
+    async def insert_rollout(self, rollout: RolloutState, group_id: UUID) -> UUID:
+        """Insert a rollout state for tracking individual rollout execution.
+        
+        Args:
+            rollout: RolloutState instance with execution metrics
+            group_id: UUID of the parent rollout group
+            
+        Returns:
+            UUID of the inserted rollout
+        """
+        if self._db is None:
+            raise RuntimeError("Database unavailable")
+        
+        db_rollout = RolloutStateDB(
+            id=rollout.id,
+            rollout_group_id=group_id,
+            trajectory_id=None,  # Set later when trajectory is created
+            rollout_index=rollout.rollout_id,  # rollout_id is the index
+            status=rollout.status.value if isinstance(rollout.status, RolloutStatus) else rollout.status,
+            termination_reason=rollout.termination_reason,
+            num_turns=rollout.num_turns,
+            num_code_blocks=rollout.num_code_blocks,
+            num_errors=rollout.num_errors,
+            consecutive_errors=rollout.consecutive_errors,
+            num_format_violations=rollout.num_format_violations,
+            consecutive_format_violations=rollout.consecutive_format_violations,
+            last_format_violation_type=rollout.last_format_violation_type,
+            total_reward=rollout.total_reward,
+            started_at=rollout.started_at,
+            completed_at=rollout.completed_at,
+            duration_ms=rollout.duration_ms(),
+            session_id=rollout.session_id
+        )
+        
+        # Set format violation history via property
+        db_rollout.format_violation_history = rollout.format_violation_history
+        
+        query = """
+            INSERT INTO rollouts (
+                id, rollout_group_id, trajectory_id, rollout_index,
+                status, termination_reason, num_turns, num_code_blocks,
+                num_errors, consecutive_errors, num_format_violations,
+                consecutive_format_violations, last_format_violation_type,
+                format_violation_history_json, total_reward, started_at,
+                completed_at, duration_ms, session_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+        """
+        
+        await self._db.execute(
+            query,
+            db_rollout.id, db_rollout.rollout_group_id, db_rollout.trajectory_id,
+            db_rollout.rollout_index, db_rollout.status, db_rollout.termination_reason,
+            db_rollout.num_turns, db_rollout.num_code_blocks, db_rollout.num_errors,
+            db_rollout.consecutive_errors, db_rollout.num_format_violations,
+            db_rollout.consecutive_format_violations, db_rollout.last_format_violation_type,
+            db_rollout.format_violation_history_json, db_rollout.total_reward,
+            db_rollout.started_at, db_rollout.completed_at, db_rollout.duration_ms,
+            db_rollout.session_id
+        )
+        
+        logging.getLogger("pythonformer.storage").info(
+            f"Inserted rollout {rollout.id} (index {rollout.rollout_id}) for group {group_id}"
+        )
+        
+        return rollout.id
+    
+    async def update_rollout(self, rollout: RolloutState) -> None:
+        """Update a rollout state with current execution metrics.
+        
+        Args:
+            rollout: RolloutState instance with updated metrics
+        """
+        if self._db is None:
+            raise RuntimeError("Database unavailable")
+        
+        query = """
+            UPDATE rollouts SET
+                status = $2,
+                termination_reason = $3,
+                num_turns = $4,
+                num_code_blocks = $5,
+                num_errors = $6,
+                consecutive_errors = $7,
+                num_format_violations = $8,
+                consecutive_format_violations = $9,
+                last_format_violation_type = $10,
+                format_violation_history_json = $11,
+                total_reward = $12,
+                completed_at = $13,
+                duration_ms = $14,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $1
+        """
+        
+        await self._db.execute(
+            query,
+            rollout.id,
+            rollout.status.value if isinstance(rollout.status, RolloutStatus) else rollout.status,
+            rollout.termination_reason,
+            rollout.num_turns,
+            rollout.num_code_blocks,
+            rollout.num_errors,
+            rollout.consecutive_errors,
+            rollout.num_format_violations,
+            rollout.consecutive_format_violations,
+            rollout.last_format_violation_type,
+            json.dumps(rollout.format_violation_history),
+            rollout.total_reward,
+            rollout.completed_at,
+            rollout.duration_ms()
+        )
+        
+        logging.getLogger("pythonformer.storage").debug(
+            f"Updated rollout {rollout.id} (status: {rollout.status})"
+        )
+    
+    async def link_rollout_to_trajectory(self, rollout_id: UUID, trajectory_id: UUID) -> None:
+        """Link a rollout to its trajectory after trajectory is created.
+        
+        Args:
+            rollout_id: UUID of the rollout
+            trajectory_id: UUID of the trajectory
+        """
+        if self._db is None:
+            raise RuntimeError("Database unavailable")
+        
+        query = """
+            UPDATE rollouts SET
+                trajectory_id = $2,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $1
+        """
+        
+        await self._db.execute(query, rollout_id, trajectory_id)
+        
+        logging.getLogger("pythonformer.storage").debug(
+            f"Linked rollout {rollout_id} to trajectory {trajectory_id}"
+        )
+    
+    async def update_rollout_group_statistics(
+        self, 
+        group_id: UUID, 
+        rollout_rewards: List[float],
+        status_counts: Dict[str, int]
+    ) -> None:
+        """Update rollout group with aggregate statistics.
+        
+        Args:
+            group_id: UUID of the rollout group
+            rollout_rewards: List of total_reward values from all rollouts
+            status_counts: Dict mapping status to count (e.g., {'completed': 5, 'failed': 3})
+        """
+        if self._db is None:
+            raise RuntimeError("Database unavailable")
+        
+        # Calculate statistics
+        import statistics
+        reward_mean = statistics.mean(rollout_rewards) if rollout_rewards else 0.0
+        reward_std = statistics.stdev(rollout_rewards) if len(rollout_rewards) > 1 else 0.0
+        reward_min = min(rollout_rewards) if rollout_rewards else 0.0
+        best_reward = max(rollout_rewards) if rollout_rewards else 0.0
+        
+        # Get best rollout ID
+        best_rollout_query = """
+            SELECT id FROM rollouts 
+            WHERE rollout_group_id = $1 
+            ORDER BY total_reward DESC 
+            LIMIT 1
+        """
+        best_rollout_row = await self._db.fetch_one(best_rollout_query, group_id)
+        best_rollout_id = best_rollout_row["id"] if best_rollout_row else None
+        
+        query = """
+            UPDATE rollout_groups SET
+                num_completed = $2,
+                num_failed = $3,
+                num_error = $4,
+                num_timeout = $5,
+                best_rollout_id = $6,
+                best_reward = $7,
+                reward_mean = $8,
+                reward_std = $9,
+                reward_min = $10,
+                completed_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $1
+        """
+        
+        await self._db.execute(
+            query,
+            group_id,
+            status_counts.get('completed', 0),
+            status_counts.get('failed', 0),
+            status_counts.get('error', 0),
+            status_counts.get('timeout', 0),
+            best_rollout_id,
+            best_reward,
+            reward_mean,
+            reward_std,
+            reward_min
+        )
+        
+        logging.getLogger("pythonformer.storage").info(
+            f"Updated rollout group {group_id} statistics: "
+            f"mean={reward_mean:.3f}, std={reward_std:.3f}, best={best_reward:.3f}"
+        )
+    
+    async def get_rollout_group(self, group_id: UUID) -> Optional[RolloutGroup]:
+        """Retrieve a rollout group by ID.
+        
+        Args:
+            group_id: UUID of the rollout group
+            
+        Returns:
+            RolloutGroup instance or None if not found
+        """
+        if self._db is None:
+            return None
+        
+        row = await self._db.fetch_one(
+            "SELECT * FROM rollout_groups WHERE id = $1",
+            group_id
+        )
+        
+        if not row:
+            return None
+        
+        return RolloutGroup(
+            id=row["id"],
+            task_id=row["task_id"],
+            environment=row["environment"],
+            num_rollouts=row["num_rollouts"],
+            num_completed=row["num_completed"],
+            num_failed=row["num_failed"],
+            num_error=row["num_error"],
+            num_timeout=row["num_timeout"],
+            best_rollout_id=row["best_rollout_id"],
+            best_reward=row["best_reward"],
+            reward_mean=row["reward_mean"],
+            reward_std=row["reward_std"],
+            reward_min=row["reward_min"],
+            config=json.loads(row["config_json"] or "{}"),
+            completed_at=row["completed_at"],
+            created_at=row["created_at"]
+        )
+    
+    async def get_rollouts_by_group(self, group_id: UUID) -> List[RolloutState]:
+        """Retrieve all rollouts for a group.
+        
+        Args:
+            group_id: UUID of the rollout group
+            
+        Returns:
+            List of RolloutState instances
+        """
+        if self._db is None:
+            return []
+        
+        rows = await self._db.fetch(
+            "SELECT * FROM rollouts WHERE rollout_group_id = $1 ORDER BY rollout_index",
+            group_id
+        )
+        
+        rollouts = []
+        for row in rows:
+            rollout = RolloutState(
+                id=row["id"],
+                rollout_id=row["rollout_index"],
+                status=RolloutStatus(row["status"]),
+                session_id=row["session_id"],
+                num_turns=row["num_turns"],
+                num_code_blocks=row["num_code_blocks"],
+                num_errors=row["num_errors"],
+                consecutive_errors=row["consecutive_errors"],
+                num_format_violations=row["num_format_violations"],
+                consecutive_format_violations=row["consecutive_format_violations"],
+                last_format_violation_type=row["last_format_violation_type"],
+                format_violation_history=json.loads(row["format_violation_history_json"] or "[]"),
+                total_reward=row["total_reward"],
+                termination_reason=row["termination_reason"],
+                started_at=row["started_at"],
+                completed_at=row["completed_at"],
+                created_at=row["created_at"]
+            )
+            rollouts.append(rollout)
+        
+        return rollouts
 
 
 __all__ = [

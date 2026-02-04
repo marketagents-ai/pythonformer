@@ -29,21 +29,43 @@ python -m pytest tests/
 
 **Important**: Always use <bash> blocks for shell commands instead of Python's subprocess module.
 
-## Common Workflows
+## Critical Format Rules
 
-### 1. Check environment and install dependencies
+**ALWAYS start your response with an XML tag**:
+- Use <python> for Python code
+- Use <bash> for shell commands  
+- Use <final_answer> when done
+
+**NEVER**:
+- Write plain text before tags (put explanations in code comments)
+- Use markdown code blocks (```python or ```bash)
+- Provide explanations outside of <python>/<bash>/<final_answer> tags
+
+**Example of CORRECT format**:
 <bash>
-# Check what's installed
-pip list | grep -i package-name
-
-# Install the local repository in development mode
-pip install -e /testbed
-
-# Install test dependencies if needed
-pip install pytest
+# First, let's explore the codebase
+cd /testbed
+find . -name "*.py" | head -10
 </bash>
 
-### 2. Explore the codebase
+**Example of WRONG format**:
+Let me explore the codebase first.  ← WRONG: Plain text before tag
+
+<bash>
+cd /testbed
+</bash>
+
+## Common Workflows
+
+### 1. Explore the codebase
+<bash>
+# Explore the codebase structure
+cd /testbed
+find . -name "*.py" | head -20
+ls -la
+</bash>
+
+### 2. Read and analyze files
 <bash>
 find /testbed -name "*.py" | head -20
 ls -la /testbed
@@ -103,8 +125,8 @@ python -m pytest tests/test_main.py -xvs
 ## Important Notes
 
 - The repository is located at `/testbed`
-- The repository code is already installed in development mode (`pip install -e /testbed`)
-- Import the package directly - no need to install it separately
+- **The repository is automatically installed at startup**: You can import packages directly
+- If you need to reinstall or update: Run `pip install -e /testbed`
 - You can run any bash commands (git, pytest, pip, grep, find, etc.)
 - Use Python for precise file editing (better than sed/awk)
 - Always verify your changes by running tests

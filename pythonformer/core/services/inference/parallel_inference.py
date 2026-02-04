@@ -119,3 +119,94 @@ class ParallelInferenceService(InferenceService):
 
         outputs = await self._orchestrator.run_parallel_ai_completion(threads)
         return [o.content if o else "" for o in outputs]
+
+    async def batch_generate_identical(
+        self,
+        *,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        n: int = 1,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[str]:
+        """Generate N responses for the same prompt (homogeneous batch, e.g., turn 0).
+
+        Uses batch_generate with N copies of the prompt for efficient parallel execution.
+
+        Args:
+            prompt: Single prompt to replicate
+            system_prompt: Optional system prompt
+            n: Number of identical responses to generate
+            model: Optional model override
+            temperature: Optional temperature override
+            max_tokens: Optional token limit override
+
+        Returns:
+            List of N generated responses
+        """
+        return await self.batch_generate(
+            prompts=[prompt] * n,
+            system_prompt=system_prompt,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        )
+
+    async def batch_generate_conversations(
+        self,
+        *,
+        conversations: List[tuple[List[Dict[str, str]], Optional[str]]],
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[str]:
+        """Generate responses for multiple conversations with different histories (heterogeneous batch, e.g., turn > 0).
+
+        Builds one ChatThread per conversation and executes them in parallel via minference.
+
+        Args:
+            conversations: List of (messages, system_prompt) tuples, one per conversation
+            model: Optional model override
+            temperature: Optional temperature override
+            max_tokens: Optional token limit override
+
+        Returns:
+            List of generated responses, one per conversation
+        """
+        if not conversations:
+            return []
+
+        threads = []
+        for i, (messages, sys_prompt) in enumerate(conversations):
+            # Map messages to ChatMessage objects
+            history = []
+            for m in messages[:-1]:
+                role = MessageRole.user if m["role"] in ["user", "tool"] else MessageRole.assistant
+                history.append(ChatMessage(role=role, content=m["content"]))
+
+            new_message = messages[-1]["content"] if messages else ""
+
+            thread = ChatThread(
+                name=f"conversation-{i}",
+                system_prompt=SystemPrompt(
+                    name="sys",
+                    content=sys_prompt or "You are a helpful assistant."
+                ),
+                llm_config=LLMConfig(
+                    client=self.llm_client,
+                    model=model or self.default_model,
+                    temperature=temperature if temperature is not None else self.default_temperature,
+                    max_tokens=max_tokens if max_tokens is not None else self.default_max_tokens,
+                    response_format=ResponseFormat.text,
+                ),
+                history=history,
+                new_message=new_message,
+            )
+            threads.append(thread)
+
+        outputs = await self._orchestrator.run_parallel_ai_completion(threads)
+        return [o.content if o else "" for o in outputs]
