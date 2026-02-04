@@ -1,21 +1,25 @@
 """Reward system for Pythonformer trajectories."""
 
 from pythonformer.core.models import TrajectoryMetrics
-from pythonformer.core.rewards.base import RewardFunction
+from pythonformer.core.rewards.base import (
+    RewardFunction,
+    register_reward_function,
+    get_reward_function,
+    list_reward_functions,
+)
 from pythonformer.core.rewards.common import (
-    REWARD_FUNCTIONS,
     EfficiencyAware,
     NormalizedReward,
     SimpleCorrectness,
-    get_reward_function,
 )
 
 __all__ = [
     "RewardFunction",
     "TrajectoryMetrics",
-    "REWARD_FUNCTIONS",
     "SimpleCorrectness",
     "EfficiencyAware",
     "NormalizedReward",
+    "register_reward_function",
     "get_reward_function",
+    "list_reward_functions",
 ]

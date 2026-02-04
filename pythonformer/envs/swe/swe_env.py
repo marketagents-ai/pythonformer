@@ -6,6 +6,7 @@ that provide access to repository code at /testbed.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence
 
 from datasets import load_dataset
@@ -20,9 +21,16 @@ from ..config import (
     EnvironmentType,
     LLMClientType,
     REPLSettings,
+    RolloutTerminationPolicy,
     SubLLMSettings,
 )
 from ..environment import Environment, EnvironmentError, Task, register_environment
+from ..workspace_utils import format_workspace_context
+
+# Import SWE-specific reward functions to register them
+from . import swe_rewards  # noqa: F401
+
+logger = logging.getLogger(__name__)
 
 
 # =============================================================================
@@ -166,6 +174,16 @@ DEFAULT_SWE_CONFIG = EnvConfig(
         max_tokens=2048,
         temperature=0.5,
     ),
+    # More lenient termination policy for SWE tasks
+    # SWE tasks are complex and may require trial and error
+    rollout_termination_policy=RolloutTerminationPolicy(
+        terminate_on_format_violation=True,  # Still enforce format
+        max_format_violations=1,
+        max_consecutive_errors=5,  # More lenient (default: 3)
+        max_total_errors=10,  # More lenient (default: 5)
+        enable_max_turns_termination=True,
+        min_code_blocks_before_answer=1,
+    ),
     dataset=DatasetSettings(
         environment=EnvironmentType.SWE,
         dataset_name="SWE-bench/SWE-smith-py",
@@ -186,7 +204,7 @@ DEFAULT_SWE_CONFIG = EnvConfig(
         output_sharegpt=True,
         mask_observations=False,
         enable_rewards=True,
-        reward_function="simple",
+        reward_function="swe_progress",  # Use SWE-specific reward function
     ),
     debug=False,
 )
@@ -323,6 +341,10 @@ class SWEEnv(Environment):
     # Behaviour hooks
     # ------------------------------------------------------------------
     
+    def prepare_repl_context(self, task: Task) -> Optional[str]:
+        """Return None - SWE tasks don't need context uploaded."""
+        return None
+    
     async def run_task(self, task: Task) -> Any:
         self._current_task = task
         try:
@@ -373,7 +395,8 @@ class SWEEnv(Environment):
                 sub_agent_config=sub_agent_config,
             )
             try:
-                yield SandboxSession(sandbox, session_id)
+                session = SandboxSession(sandbox, session_id)
+                yield session
             finally:
                 await sandbox.delete_session(session_id)
         else:
@@ -457,19 +480,19 @@ class SWEEnv(Environment):
         meta = task.metadata
         
         # Build problem description
-        parts = [task.prompt]
+        prompt = task.prompt
         
         # Add repository info if available
         repo = meta.get("repo", "")
         if repo:
-            parts.append(f"\n\nRepository: {repo}")
+            prompt += f"\n\nRepository: {repo}"
         
         # Add hints if available
         hints = meta.get("hints")
         if hints:
-            parts.append(f"\nHints: {hints}")
+            prompt += f"\nHints: {hints}"
         
-        return "\n".join(parts)
+        return prompt
 
     def enable_bash_for_task(self, task: Task) -> bool:
         """SWE tasks always need bash."""

@@ -96,9 +96,113 @@ class SimpleEqualityVerifier(AnswerVerifier):
         return False
 
 
+class MathematicalVerifier(AnswerVerifier):
+    """Verifier that checks mathematical equivalence using sympy."""
+
+    def __init__(self, *, tolerance: float = 1e-6) -> None:
+        self.tolerance = tolerance
+
+    def _parse_to_sympy(self, text: str):
+        """Try to parse text as a mathematical expression using sympy."""
+        try:
+            import sympy as sp
+            
+            # Clean up common LaTeX commands
+            cleaned = text.strip()
+            cleaned = cleaned.replace(r'\dfrac', r'\frac')
+            cleaned = cleaned.replace(r'\tfrac', r'\frac')
+            cleaned = cleaned.replace(r'\,', '')
+            cleaned = cleaned.replace(r'\:', '')
+            cleaned = cleaned.replace(r'\;', '')
+            cleaned = cleaned.replace(r'\!', '')
+            cleaned = cleaned.replace(r'\left', '')
+            cleaned = cleaned.replace(r'\right', '')
+            
+            # Try parsing as LaTeX first
+            try:
+                return sp.sympify(cleaned, evaluate=True)
+            except:
+                pass
+            
+            # Try parsing as plain expression
+            try:
+                return sp.sympify(text.strip(), evaluate=True)
+            except:
+                pass
+            
+            # Try evaluating as Python expression
+            try:
+                result = eval(text.strip(), {"__builtins__": {}}, {})
+                return sp.sympify(result)
+            except:
+                pass
+            
+            return None
+        except Exception:
+            return None
+
+    def _are_equivalent(self, expr1, expr2) -> bool:
+        """Check if two sympy expressions are mathematically equivalent."""
+        try:
+            import sympy as sp
+            
+            if expr1 is None or expr2 is None:
+                return False
+            
+            # Direct equality
+            if expr1 == expr2:
+                return True
+            
+            # Simplify and compare
+            diff = sp.simplify(expr1 - expr2)
+            if diff == 0:
+                return True
+            
+            # Numerical comparison for floats
+            try:
+                val1 = float(expr1.evalf())
+                val2 = float(expr2.evalf())
+                if abs(val1 - val2) < self.tolerance:
+                    return True
+            except:
+                pass
+            
+            return False
+        except Exception:
+            return False
+
+    def verify(
+        self,
+        *,
+        expected: Optional[str],
+        candidates: List[str],
+        task_metadata: Optional[Dict[str, Any]] = None,
+        trajectory: Optional[TrajectoryResult] = None,
+    ) -> Optional[bool]:
+        if expected is None or not candidates:
+            return None
+        
+        expected_expr = self._parse_to_sympy(expected)
+        if expected_expr is None:
+            # Fallback to string comparison if parsing fails
+            expected_norm = expected.strip().lower()
+            for candidate in candidates:
+                if candidate.strip().lower() == expected_norm:
+                    return True
+            return False
+        
+        for candidate in candidates:
+            candidate_expr = self._parse_to_sympy(candidate)
+            if self._are_equivalent(expected_expr, candidate_expr):
+                return True
+        
+        return False
+
+
 __all__ = [
     "AnswerParser",
     "BoxedAnswerParser",
     "AnswerVerifier",
     "SimpleEqualityVerifier",
+    "MathematicalVerifier",
 ]

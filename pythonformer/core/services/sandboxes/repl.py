@@ -79,13 +79,23 @@ class REPLSandbox(SandboxService):
             data["server_url"] = data["config"].server_url
         
         super().__init__(**data)
-        self._client = REPLClient(self.server_url)
+        
+        # Get timeout from config, default to 120 seconds
+        timeout_seconds = 120
+        if self.config and self.config.session:
+            timeout_seconds = self.config.session.timeout_seconds
+        
+        self._client = REPLClient(self.server_url, timeout_seconds=timeout_seconds)
 
     @property
     def client(self) -> REPLClient:
         """Get the underlying REPL client."""
         if self._client is None:
-            self._client = REPLClient(self.server_url)
+            # Get timeout from config, default to 120 seconds
+            timeout_seconds = 120
+            if self.config and self.config.session:
+                timeout_seconds = self.config.session.timeout_seconds
+            self._client = REPLClient(self.server_url, timeout_seconds=timeout_seconds)
         return self._client
 
     # ========================================================================

@@ -5,12 +5,45 @@ Defines the interface for trajectory evaluation.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING, Type
 
 from pydantic import BaseModel, ConfigDict
 
 if TYPE_CHECKING:
     from pythonformer.core.models.trajectory import TrajectoryMetrics
+
+
+# Global registry for reward functions
+_REWARD_REGISTRY: Dict[str, Type["RewardFunction"]] = {}
+
+
+def register_reward_function(name: str):
+    """Decorator to register a reward function.
+    
+    Usage:
+        @register_reward_function("my_reward")
+        class MyReward(RewardFunction):
+            ...
+    """
+    def decorator(cls: Type[RewardFunction]) -> Type[RewardFunction]:
+        _REWARD_REGISTRY[name] = cls
+        return cls
+    return decorator
+
+
+def get_reward_function(name: str, **kwargs) -> "RewardFunction":
+    """Get a reward function by name."""
+    if name not in _REWARD_REGISTRY:
+        raise ValueError(
+            f"Unknown reward function: {name}. "
+            f"Available: {list(_REWARD_REGISTRY.keys())}"
+        )
+    return _REWARD_REGISTRY[name](**kwargs)
+
+
+def list_reward_functions() -> List[str]:
+    """List all registered reward functions."""
+    return list(_REWARD_REGISTRY.keys())
 
 
 class RewardFunction(BaseModel, ABC):

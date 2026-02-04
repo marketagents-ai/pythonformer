@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
     -- Outcome
     success BOOLEAN NOT NULL,
     final_answer TEXT,
+    expected_answer TEXT,
     answer_correct BOOLEAN,
     
     -- Execution metrics

@@ -330,6 +330,7 @@ class EnvStorageService(SQLStorageService):
             environment=environment,
             success=trajectory.success,
             final_answer=trajectory.final_answer,
+            expected_answer=metadata.get("expected_answer") if metadata else None,
             answer_correct=trajectory.answer_correct,
             num_code_blocks=trajectory.num_code_blocks,
             num_errors=trajectory.num_errors,
@@ -346,17 +347,17 @@ class EnvStorageService(SQLStorageService):
         query = """
             INSERT INTO trajectories (
                 id, rollout_id, rollout_group_id, rollout_index,
-                task_id, environment, success, final_answer, answer_correct,
+                task_id, environment, success, final_answer, expected_answer, answer_correct,
                 num_code_blocks, num_errors, total_reward, step_rewards_json,
                 reward_function, efficiency_score, quality_score,
                 system_prompt, model_name, metadata_json
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         """
         await self._db.execute(
             query,
             db_traj.id, db_traj.rollout_id, db_traj.rollout_group_id, db_traj.rollout_index,
             db_traj.task_id, db_traj.environment, db_traj.success,
-            db_traj.final_answer, db_traj.answer_correct,
+            db_traj.final_answer, db_traj.expected_answer, db_traj.answer_correct,
             db_traj.num_code_blocks, db_traj.num_errors, db_traj.total_reward,
             db_traj.step_rewards_json, db_traj.reward_function,
             db_traj.efficiency_score, db_traj.quality_score,

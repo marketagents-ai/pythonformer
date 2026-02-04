@@ -25,8 +25,9 @@ class REPLClient:
     Manages sessions and executes code via HTTP API. All methods are async.
     """
 
-    def __init__(self, server_url: str = "http://localhost:5003"):
+    def __init__(self, server_url: str = "http://localhost:5003", timeout_seconds: int = 120):
         self.server_url = server_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
         self.session_id: Optional[str] = None
         self._http_session: Optional[aiohttp.ClientSession] = None
 
@@ -101,7 +102,7 @@ class REPLClient:
         async with session.post(
             f"{self.server_url}/session/create",
             json=payload,
-            timeout=aiohttp.ClientTimeout(total=30),
+            timeout=aiohttp.ClientTimeout(total=60),  # Increased from 30s to 60s for startup commands
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
@@ -127,7 +128,7 @@ class REPLClient:
         async with session.post(
             f"{self.server_url}/session/{sid}/execute",
             json={"code": code},
-            timeout=aiohttp.ClientTimeout(total=120),
+            timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),
         ) as resp:
             body = await resp.text()
             if resp.status >= 400:

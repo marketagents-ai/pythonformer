@@ -1066,8 +1066,9 @@ class Environment(BaseModel, ABC):
                         except Exception:
                             pass
                     if self.config.dataset.output_sharegpt and hasattr(self.data_inserter, "insert_sharegpt_dataset"):
-                        # Only insert ShareGPT for successful rollouts with final answers
-                        if res.success and res.final_answer:
+                        # Only insert ShareGPT for successful rollouts with correct answers
+                        # Skip if answer is incorrect (answer_correct=False)
+                        if res.success and res.final_answer and res.answer_correct is not False:
                             conversations = [{"from": "system", "value": res.system_prompt}]
                             role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
                             
@@ -1470,8 +1471,9 @@ class Environment(BaseModel, ABC):
                 except Exception as e:
                     logging.getLogger("pythonformer.envs").error(f"Error recording sandbox session: {e}")
             
-            # Insert ShareGPT dataset if enabled (only for successful rollouts with final answers)
-            if self.config.dataset.output_sharegpt and result.success and result.final_answer:
+            # Insert ShareGPT dataset if enabled (only for successful rollouts with correct answers)
+            # Skip if answer is incorrect (answer_correct=False)
+            if self.config.dataset.output_sharegpt and result.success and result.final_answer and result.answer_correct is not False:
                 conversations = [{"from": "system", "value": result.system_prompt}]
                 role_map = {"user": "human", "assistant": "gpt", "tool": "tool"}
                 

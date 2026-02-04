@@ -67,6 +67,7 @@ class DockerContainerSession:
         cleanup: bool = True,
         volumes: Optional[Dict[str, Dict[str, str]]] = None,
         environment: Optional[Dict[str, str]] = None,
+        startup_commands: Optional[List[str]] = None,
     ):
         """Initialize Docker container session.
         
@@ -79,6 +80,7 @@ class DockerContainerSession:
             cleanup: Whether to remove container on stop
             volumes: Volume mounts for container
             environment: Environment variables for container
+            startup_commands: Shell commands to run at container startup
         """
         if not DOCKER_AVAILABLE:
             raise ImportError("docker package required: pip install docker")
@@ -91,6 +93,7 @@ class DockerContainerSession:
         self.cleanup = cleanup
         self.volumes = volumes or {}
         self.environment = environment or {}
+        self.startup_commands = startup_commands or []
         
         # Automatically mount current project root to /pythonformer
         # Get pythonformer project root (5 levels up from this file)
@@ -216,14 +219,27 @@ class DockerContainerSession:
     
     def _build_startup_script(self) -> str:
         """Build the container startup script."""
-        return f"""
-set -e
-echo "Installing REPL server dependencies..."
-pip install -q flask 2>&1 | grep -v "already satisfied" || true
-echo "Starting REPL server on port {self.server_port}..."
-cd /pythonformer/pythonformer/core/services/sandboxes/server
-python app.py --port {self.server_port} --host 0.0.0.0
-"""
+        script_parts = [
+            "set -e",
+            "echo 'Installing REPL server dependencies...'",
+            "pip install -q flask 2>&1 | grep -v 'already satisfied' || true",
+        ]
+        
+        # Add startup commands if provided
+        if self.startup_commands:
+            script_parts.append("echo 'Running startup commands...'")
+            for cmd in self.startup_commands:
+                script_parts.append(f"echo '  > {cmd}'")
+                script_parts.append(cmd)
+        
+        # Start REPL server
+        script_parts.extend([
+            f"echo 'Starting REPL server on port {self.server_port}...'",
+            "cd /pythonformer/pythonformer/core/services/sandboxes/server",
+            f"python app.py --port {self.server_port} --host 0.0.0.0"
+        ])
+        
+        return "\n".join(script_parts)
     
     def _wait_for_port_mapping(self) -> None:
         """Wait for container port mapping to be available."""
@@ -408,6 +424,7 @@ class DockerSandboxService(SandboxService):
                 cleanup=True,
                 volumes=effective_volumes,
                 environment=effective_env,
+                startup_commands=self.config.session.startup_commands,
             )
             try:
                 repl_url = self._container_session.start()

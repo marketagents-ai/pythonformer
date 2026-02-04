@@ -484,6 +484,210 @@ python -m pythonformer.core.dashboard.app
 - Better bash isolation
 - Automatic resource scaling
 
+## Reward System
+
+### Why SWE Needs Custom Rewards
+
+Unlike other environments (Math, OOLONG, HotpotQA) that have simple expected answers to compare, SWE tasks only have reference patches. This means:
+- `answer_correct` is always `None` (unknown)
+- Standard `simple` reward function gives 0.0 for all tasks
+- Need completion-based or test-based rewards instead
+
+### Available Reward Functions
+
+#### 1. swe_progress (Recommended for Training)
+Always-positive rewards that encourage exploration and completion:
+
+```python
+Rewards:
+- Base attempt: +0.2 (for trying)
+- Code blocks: +0.05 per block (capped at +0.3)
+- Completion: +0.5 (for final answer)
+- Errors: -0.03 per error
+
+Range: 0.2 to 1.0 (always positive)
+```
+
+**Best for**: Early training, encouraging exploration, GRPO with positive rewards
+
+**Example**:
+```python
+# Successful completion with 8 code blocks, 2 errors
+reward = 0.2 + 0.3 + 0.5 - 0.06 = 0.94
+```
+
+#### 2. swe_completion
+Quality-focused rewards based on completion and efficiency:
+
+```python
+Rewards:
+- Base completion: +0.5
+- Efficiency bonus: up to +0.3 (fewer turns)
+- Quality penalty: -0.05 per error
+- Incomplete penalty: -0.3 (no final answer)
+
+Range: 0.0 to 0.8
+```
+
+**Best for**: Production training with quality focus
+
+**Example**:
+```python
+# Completed in 10 turns (efficient), 1 error
+reward = 0.5 + 0.25 - 0.05 = 0.70
+```
+
+#### 3. swe_test_based
+Infers success from behavior patterns and test results:
+
+```python
+Heuristics:
+- 0 errors + 3+ code blocks = likely passed (+0.7)
+- ≤2 errors + 5+ code blocks = partial success (+0.3)
+- Otherwise = base reward only
+
+Range: 0.0 to 1.2
+```
+
+**Best for**: When test results can be inferred from execution patterns
+
+### Configuration
+
+**Via Config File**:
+```python
+from pythonformer.envs.config import EnvConfig, DatasetSettings
+
+config = EnvConfig(
+    name="swe",
+    dataset=DatasetSettings(
+        enable_rewards=True,
+        reward_function="swe_progress",  # or "swe_completion", "swe_test_based"
+    ),
+)
+```
+
+**Via CLI** (uses default from environment):
+```bash
+# Uses swe_progress by default
+python pythonformer/run.py --env swe --limit 10 --num-rollouts 4
+```
+
+### Reward Verification
+
+Check if rewards are working correctly:
+
+```bash
+# Run verification script
+python verify_rewards.py
+
+# Example output:
+Reward Function: swe_progress
+Recent Rollouts: 8
+Positive Rewards: 8 (100.0%)
+Negative Rewards: 0 (0.0%)
+Zero Rewards: 0 (0.0%)
+Mean Reward: 0.710
+Min Reward: 0.480
+Max Reward: 0.940
+Best Reward: 0.940
+```
+
+### Database Queries
+
+**View reward distribution**:
+```sql
+SELECT 
+    reward_function,
+    COUNT(*) as num_rollouts,
+    AVG(total_reward) as mean_reward,
+    STDDEV(total_reward) as std_reward,
+    MIN(total_reward) as min_reward,
+    MAX(total_reward) as max_reward
+FROM trajectories
+WHERE environment = 'swe'
+GROUP BY reward_function;
+```
+
+**Compare reward functions**:
+```sql
+SELECT 
+    t.reward_function,
+    COUNT(*) as total,
+    SUM(CASE WHEN t.total_reward > 0 THEN 1 ELSE 0 END) as positive,
+    SUM(CASE WHEN t.total_reward = 0 THEN 1 ELSE 0 END) as zero,
+    SUM(CASE WHEN t.total_reward < 0 THEN 1 ELSE 0 END) as negative
+FROM trajectories t
+WHERE t.environment = 'swe'
+GROUP BY t.reward_function;
+```
+
+### Creating Custom SWE Rewards
+
+You can create your own reward functions for SWE tasks:
+
+```python
+# In pythonformer/envs/swe/swe_rewards.py
+from pythonformer.core.rewards.base import RewardFunction, register_reward_function
+from pythonformer.core.models import TrajectoryMetrics
+
+@register_reward_function("swe_custom")
+class SWECustomReward(RewardFunction):
+    """Custom reward for SWE tasks."""
+    
+    base_reward: float = 0.5
+    test_pass_bonus: float = 0.5
+    error_penalty: float = 0.1
+    
+    def compute(self, metrics: TrajectoryMetrics) -> Dict[str, Any]:
+        reward = 0.0
+        
+        if metrics.success:
+            reward += self.base_reward
+            
+            # Bonus for clean execution
+            if metrics.num_errors == 0:
+                reward += self.test_pass_bonus
+        
+        # Penalty for errors
+        reward -= self.error_penalty * metrics.num_errors
+        
+        return {
+            "total_reward": max(0.0, reward),  # Clamp to non-negative
+            "final_step_reward": reward,
+            "metadata": {
+                "reward_function": self.name,
+                "success": metrics.success,
+                "num_errors": metrics.num_errors,
+            }
+        }
+```
+
+### Reward Strategy Evolution
+
+**Current (Level 1)**: Completion-based rewards
+- ✅ `swe_progress`: Always positive, encourages attempts
+- ✅ `swe_completion`: Quality-focused
+- ✅ `swe_test_based`: Heuristic-based inference
+
+**Future (Level 2)**: Test result parsing
+- 🚧 Parse pytest output from trajectory
+- 🚧 Reward based on actual test pass/fail
+- 🚧 Support partial credit
+
+**Future (Level 3)**: Automated test execution
+- 📋 Run tests after completion
+- 📋 Use SWE-bench evaluation harness
+- 📋 Ground truth rewards
+
+### Comparison with Other Environments
+
+| Environment | Expected Answer | Reward Function | Reward Range |
+|-------------|----------------|-----------------|--------------|
+| Math | Yes (number) | `simple` | -0.5 to 1.0 |
+| OOLONG | Yes (string) | `simple` | -0.5 to 1.0 |
+| HotpotQA | Yes (string) | `simple` | -0.5 to 1.0 |
+| SWE | No (patch only) | `swe_progress` | 0.2 to 1.0 |
+
 ## See Also
 
 - **Architecture**: `agent_scratchpad/SWE_PARALLEL_ROLLOUTS_PLAN.md`
@@ -491,3 +695,5 @@ python -m pythonformer.core.dashboard.app
 - **Format Rules**: `agent_scratchpad/PROMPT_FORMAT_ENFORCEMENT.md`
 - **Sandbox Service**: `pythonformer/core/services/sandboxes/SANDBOX.md`
 - **Dashboard**: `pythonformer/core/dashboard/readme.md`
+- **Reward System**: `agent_scratchpad/REWARD_AUTO_REGISTRATION.md`
+- **Reward Strategy**: `agent_scratchpad/SWE_REWARD_STRATEGY.md`

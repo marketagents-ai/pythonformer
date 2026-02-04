@@ -310,6 +310,7 @@ class TrajectoryResultDB(DBEntity, table=True):
     # Core fields
     success: bool = SQLField(..., description="Whether trajectory completed successfully")
     final_answer: str = SQLField(default="", description="Extracted final answer")
+    expected_answer: Optional[str] = SQLField(default=None, description="Expected/ground truth answer")
     answer_correct: Optional[bool] = SQLField(
         default=None,
         index=True,

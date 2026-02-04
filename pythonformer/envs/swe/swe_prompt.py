@@ -57,19 +57,15 @@ cd /testbed
 
 ## Common Workflows
 
-### 1. Check environment and install dependencies
+### 1. Explore the codebase
 <bash>
-# Check what's installed
-pip list | grep -i package-name
-
-# Install the local repository in development mode
-pip install -e /testbed
-
-# Install test dependencies if needed
-pip install pytest
+# Explore the codebase structure
+cd /testbed
+find . -name "*.py" | head -20
+ls -la
 </bash>
 
-### 2. Explore the codebase
+### 2. Read and analyze files
 <bash>
 find /testbed -name "*.py" | head -20
 ls -la /testbed
@@ -129,8 +125,8 @@ python -m pytest tests/test_main.py -xvs
 ## Important Notes
 
 - The repository is located at `/testbed`
-- The repository code is already installed in development mode (`pip install -e /testbed`)
-- Import the package directly - no need to install it separately
+- **The repository is automatically installed at startup**: You can import packages directly
+- If you need to reinstall or update: Run `pip install -e /testbed`
 - You can run any bash commands (git, pytest, pip, grep, find, etc.)
 - Use Python for precise file editing (better than sed/awk)
 - Always verify your changes by running tests
