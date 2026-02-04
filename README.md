@@ -796,21 +796,126 @@ Fixed in latest version - each task now creates its own `REPLClient` instance fo
 
 ## Reward System
 
-The pipeline includes a pluggable reward system for trajectory evaluation and filtering.
+The pipeline includes a **pluggable reward system** with auto-registration for trajectory evaluation and filtering.
+
+### Auto-Registration Architecture
+
+Reward functions use a decorator-based registration system that allows each environment to define custom rewards without modifying core code:
+
+```python
+from pythonformer.core.rewards.base import RewardFunction, register_reward_function
+
+@register_reward_function("my_custom_reward")
+class MyCustomReward(RewardFunction):
+    def compute(self, metrics: TrajectoryMetrics) -> Dict[str, Any]:
+        # Custom reward logic
+        return {
+            "total_reward": 1.0,
+            "final_step_reward": 1.0,
+            "metadata": {"reward_function": self.name}
+        }
+```
+
+### Available Reward Functions
+
+#### Core Reward Functions (All Environments)
+
+1. **simple**: Binary reward for tasks with expected answers
+   - +1.0 for correct answer
+   - -0.5 for incorrect answer
+   - 0.0 for unknown
+   - **Best for**: Math, OOLONG, HotpotQA (have expected answers)
+
+2. **efficiency**: Considers correctness, efficiency, and code quality
+   - Base reward ±1.0 for correctness
+   - Efficiency bonus up to +0.5
+   - Error penalty -0.1 per error
+   - **Best for**: Tasks where solution quality matters
+
+3. **normalized**: Normalized by trajectory length
+   - Accounts for number of turns and code blocks
+   - **Best for**: Comparing trajectories of different lengths
+
+#### SWE-Specific Reward Functions
+
+Since SWE tasks don't have simple expected answers (only reference patches), they use specialized rewards:
+
+1. **swe_progress** (Recommended for training)
+   - Base attempt reward: +0.2
+   - Code block reward: +0.05 per block (capped at +0.3)
+   - Completion bonus: +0.5
+   - Error penalty: -0.03 per error
+   - **Range**: 0.2 to 1.0 (always positive)
+   - **Best for**: Early training, encouraging exploration
+
+2. **swe_completion**
+   - Base completion: +0.5
+   - Efficiency bonus: up to +0.3
+   - Quality penalty: -0.05 per error
+   - Incomplete penalty: -0.3
+   - **Range**: 0.0 to 0.8
+   - **Best for**: Production training with quality focus
+
+3. **swe_test_based**
+   - Infers success from behavior patterns
+   - Test pass reward: +0.7
+   - Partial success: +0.3
+   - **Range**: 0.0 to 1.2
+   - **Best for**: When test results can be inferred
 
 ### Configuration
 
 ```yaml
 dataset:
-  enable_rewards: false  # Toggle: set to true to enable
-  reward_function: "simple"  # Options: "simple", "efficiency", "normalized"
+  enable_rewards: true
+  reward_function: "simple"  # or "efficiency", "swe_progress", etc.
 ```
 
-### Available Reward Functions
+**Environment-specific defaults:**
+- **Math-Python**: `simple` (has expected answers)
+- **OOLONG**: `simple` (has expected answers)
+- **HotpotQA**: `simple` (has expected answers)
+- **SWE**: `swe_progress` (completion-based)
 
-1. **simple**: Binary reward (+1 correct, -0.5 incorrect)
-2. **efficiency**: Considers correctness, efficiency, and code quality
-3. **normalized**: Normalized by trajectory length
+### Creating Custom Reward Functions
+
+Each environment can define its own reward functions:
+
+```python
+# In your environment module (e.g., pythonformer/envs/myenv/myenv_rewards.py)
+from pythonformer.core.rewards.base import RewardFunction, register_reward_function
+from pythonformer.core.models import TrajectoryMetrics
+
+@register_reward_function("myenv_custom")
+class MyEnvCustomReward(RewardFunction):
+    base_reward: float = 1.0
+    error_penalty: float = 0.1
+    
+    def compute(self, metrics: TrajectoryMetrics) -> Dict[str, Any]:
+        reward = self.base_reward if metrics.success else 0.0
+        reward -= self.error_penalty * metrics.num_errors
+        
+        return {
+            "total_reward": reward,
+            "final_step_reward": reward,
+            "metadata": {
+                "reward_function": self.name,
+                "success": metrics.success,
+            }
+        }
+
+# In your environment file (e.g., pythonformer/envs/myenv/myenv.py)
+from . import myenv_rewards  # noqa: F401  <- Auto-registers rewards
+```
+
+### Listing Available Rewards
+
+```python
+from pythonformer.core.rewards import list_reward_functions
+
+print(list_reward_functions())
+# ['simple', 'efficiency', 'normalized', 'swe_progress', 'swe_completion', 'swe_test_based']
+```
 
 ### Standalone Reward Computation
 
@@ -818,20 +923,35 @@ Compute rewards on existing trajectories:
 
 ```bash
 # Analyze rewards
-python -m datagenie.pythonformer.reward_functions.compute_rewards \
+python -m pythonformer.reward_functions.compute_rewards \
     --input outputs/pythonformer_hotpotqa/traces_*.jsonl \
     --reward-function efficiency \
     --analyze-only
 
 # Filter high-quality trajectories
-python -m datagenie.pythonformer.reward_functions.compute_rewards \
+python -m pythonformer.reward_functions.compute_rewards \
     --input outputs/traces.jsonl \
     --reward-function simple \
     --min-reward 0.9 \
     --output outputs/high_quality.jsonl
 ```
 
-See `reward_functions/README.md` for details on creating custom reward functions.
+### Reward Verification
+
+Check if rewards are working correctly:
+
+```bash
+# Run verification script
+python verify_rewards.py
+
+# Output shows:
+# - Reward function configuration
+# - Recent rollout statistics
+# - Reward distribution (positive/negative/zero)
+# - Mean/min/max rewards
+```
+
+See `agent_scratchpad/REWARD_AUTO_REGISTRATION.md` and `agent_scratchpad/SWE_REWARD_STRATEGY.md` for implementation details.
 
 ## RLM-Compatible Features
 
